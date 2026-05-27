@@ -1,0 +1,106 @@
+name: Reusable Maven CI
+
+on:
+  workflow_call:
+    inputs:
+      needs-nms:
+        description: "Module has an NMS submodule requiring Spigot BuildTools (remapped-mojang)."
+        type: boolean
+        default: false
+      mc-version:
+        description: "Minecraft/Spigot version for BuildTools when needs-nms=true."
+        type: string
+        default: "1.21.1"
+      nms-java:
+        description: "JDK used to run BuildTools AND compile the NMS reactor (NMS code is Java 21+)."
+        type: string
+        default: "21"
+      non-nms-java:
+        description: "JSON array of JDK versions for the non-NMS matrix."
+        type: string
+        default: '["17","21"]'
+      provisioning:
+        description: "remapped-mojang source when needs-nms=true: 'buildtools' (primary) or 'nexus' (fallback mirror)."
+        type: string
+        default: "buildtools"
+      working-directory:
+        description: "Directory containing the Maven project root."
+        type: string
+        default: "."
+      maven-args:
+        description: "Extra args appended to mvn commands."
+        type: string
+        default: ""
+
+jobs:
+  verify-non-nms:
+    if: ${{ inputs.needs-nms == false }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java-version: ${{ fromJSON(inputs.non-nms-java) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - name: Set up JDK ${{ matrix.java-version }}
+        uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9  # v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java-version }}
+          cache: maven
+      - name: Run tests
+        env:
+          MAVEN_ARGS: ${{ inputs.maven-args }}
+        run: mvn -B test $MAVEN_ARGS
+        working-directory: ${{ inputs.working-directory }}
+      - name: Build package
+        env:
+          MAVEN_ARGS: ${{ inputs.maven-args }}
+        run: mvn -B package $MAVEN_ARGS
+        working-directory: ${{ inputs.working-directory }}
+
+  verify-nms:
+    if: ${{ inputs.needs-nms == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - name: Set up JDK ${{ inputs.nms-java }}
+        uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9  # v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.nms-java }}
+          cache: maven
+      - name: Restore Spigot NMS artifacts (remapped-mojang)
+        id: nms-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: ~/.m2/repository/org/spigotmc
+          key: spigot-nms-${{ runner.os }}-mc${{ inputs.mc-version }}-jdk${{ inputs.nms-java }}-btv5.3.0
+          restore-keys: |
+            spigot-nms-${{ runner.os }}-mc${{ inputs.mc-version }}-jdk${{ inputs.nms-java }}-
+      - name: Provision remapped-mojang via BuildTools (primary; runs only on cache miss)
+        if: ${{ inputs.provisioning == 'buildtools' && steps.nms-cache.outputs.cache-hit != 'true' }}
+        uses: SpraxDev/Action-SpigotMC@6419bc4cdfb60d37bd3f541f6c8d5be60e6e0933  # v5.3.0
+        with:
+          versions: ${{ inputs.mc-version }}
+          remapped: true
+          generateSrc: false
+          generateDoc: false
+          disableJavaCheck: false
+          forceRun: false
+      - name: Provision remapped-mojang from private Nexus mirror (fallback)
+        if: ${{ inputs.provisioning == 'nexus' }}
+        run: |
+          echo "::notice::Nexus fallback mode — remapped-mojang resolved as a normal Maven dependency from the private mirror (maven.wisdommee.com), configured via the caller's settings.xml/secrets. No BuildTools run. (Mirror population is a separate gate; this branch is the dim-9 fallback scaffold.)"
+      - name: Run tests
+        env:
+          MAVEN_ARGS: ${{ inputs.maven-args }}
+        run: mvn -B test $MAVEN_ARGS
+        working-directory: ${{ inputs.working-directory }}
+      - name: Build package
+        env:
+          MAVEN_ARGS: ${{ inputs.maven-args }}
+        run: mvn -B package $MAVEN_ARGS
+        working-directory: ${{ inputs.working-directory }}

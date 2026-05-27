@@ -1,0 +1,11 @@
+name: Self-test
+on:
+  push:
+    branches: ['**']
+  pull_request:
+jobs:
+  non-nms:
+    uses: UltiKits/ci-workflows/.github/workflows/maven-ci.yml@main
+    with:
+      needs-nms: false
+      working-directory: selftest-fixture
