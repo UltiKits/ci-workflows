@@ -21,8 +21,9 @@ between the `verify-non-nms` and `verify-nms` jobs.
 ## Caller Templates
 
 Copy the appropriate file from `callers/` into your module repo as
-`.github/workflows/maven-ci.yml`. Both templates pin to `@v1.0.0`; update the
-tag (or switch to a commit SHA) when you adopt a new release.
+`.github/workflows/maven-ci.yml`. Both templates pin to the floating major tag
+`@v1` to auto-receive security re-pins; immutable tags (e.g. `v1.1.0`) remain
+available if you need strict pinning.
 
 ### Non-NMS module
 
@@ -36,7 +37,7 @@ permissions:
   contents: read
 jobs:
   ci:
-    uses: UltiKits/ci-workflows/.github/workflows/maven-ci.yml@v1.0.0
+    uses: UltiKits/ci-workflows/.github/workflows/maven-ci.yml@v1
     with:
       needs-nms: false
 ```
@@ -53,7 +54,7 @@ permissions:
   contents: read
 jobs:
   ci:
-    uses: UltiKits/ci-workflows/.github/workflows/maven-ci.yml@v1.0.0
+    uses: UltiKits/ci-workflows/.github/workflows/maven-ci.yml@v1
     with:
       needs-nms: true
       mc-version: '1.21.1'
@@ -144,10 +145,13 @@ All `uses:` references are pinned to immutable commit SHAs:
 
 | Action | Tag | Pinned SHA |
 |--------|-----|-----------|
-| `actions/checkout` | v4 | `34e114876b0b11c390a56381ad16ebd13914f8d5` |
-| `actions/setup-java` | v4 | `c1e323688fd81a25caa38c78aa6df2d33d3e20d9` |
-| `actions/cache` | v4 | `0057852bfaa89a56745cba8c7296529d2fc39830` |
+| `actions/checkout` | v5.0.1 | `93cb6efe18208431cddfb8368fd83d5badbf9bfd` |
+| `actions/setup-java` | v5.2.0 | `be666c2fcd27ec809703dec50e508c2fdc7f6654` |
+| `actions/cache` | v5.0.5 | `27d5ce7f107fe9357f9df03efb73ab90386fccae` |
 | `SpraxDev/Action-SpigotMC` | v5.3.0 | `6419bc4cdfb60d37bd3f541f6c8d5be60e6e0933` |
+
+> The `actions/*` steps run on the **node24** runtime (v5 major line). Callers
+> pinned to `@v1` self-heal across future security re-pins.
 
 When updating a pinned action, resolve the new SHA, update the workflow, and
 cut a new semver release of `ci-workflows`.
@@ -171,8 +175,9 @@ cut a new semver release of `ci-workflows`.
 
 ## Versioning
 
-Callers should pin to a semver tag (`@v1.0.0`) or a full commit SHA.
-Tag `@main` is **not** recommended for production callers — `main` moves with
-every fix.
+Callers should pin to the floating major tag `@v1` (recommended — auto-receives
+security re-pins) or, for strict pinning, an immutable tag (`@v1.1.0`) or full
+commit SHA. Tag `@main` is **not** recommended for production callers — `main`
+moves with every fix.
 
-Current stable tag: **v1.0.0**
+Current stable tags: floating **@v1** → **v1.1.0**
