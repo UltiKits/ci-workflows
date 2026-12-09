@@ -14,17 +14,17 @@ EXAMPLES = {
     "Tests": "`## Tests` followed by commands and actual results.",
     "UAT": "`UAT: not required — CI metadata only` (or `UAT: required — changes player login`).",
     "Breaking": "`Breaking: none` (or `Breaking: removes the legacy configuration key`).",
-    "Docs": "`Docs: none` (or `Docs: https://example.org/guide`).",
+    "Docs": "`Docs: none`, `Docs: https://example.org/guide`, or `Docs: owner/repo#123`.",
 }
 SECTIONS = ("What and why", "Threat model", "Tests")
 BOTS = {"dependabot[bot]", "renovate[bot]"}
 ISSUE = re.compile(r"\b(?:closes|fixes|resolves)[ \t]+#([1-9][0-9]*)(?![\w/#-])", re.IGNORECASE)
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
-METADATA = re.compile(r"^ {0,3}(UAT|Breaking|Docs):[ \t]*(.*)$")
-UAT = re.compile(r"(?:required|not required)[ \t]+[—-][ \t]+(.+)")
+METADATA = re.compile(r"^ {0,3}((?i:UAT)|Breaking|Docs):[ \t]*(.*)$")
+UAT = re.compile(r"(?:required|not required)[ \t]+[—–-][ \t]+(.+)", re.IGNORECASE)
 URL = r"https?://[^\s/<>()]+[^\s<>()]*"
-DOCS = re.compile(rf"(?:none|{URL}|<{URL}>|\[[^\]\n]+\]\({URL}\))")
+DOCS = re.compile(rf"(?:(?i:none)|{URL}|<{URL}>|\[[^\]\n]+\]\({URL}\)|[\w-]+/[\w.-]+#[1-9][0-9]*)")
 PLACEHOLDER = re.compile(r"(?:todo|tbd|<[^<>:/]+>|\.{3}|…)", re.IGNORECASE)
 
 
@@ -41,10 +41,11 @@ def meaningful(text):
 
 
 def parse(body):
-    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body or "", flags=re.DOTALL)
+    body = re.sub(r"<!--.*?-->|<!--[^\r\n]*", "", body or "", flags=re.DOTALL)
     issues, sections = set(), set()
     metadata = {name: [] for name in ("UAT", "Breaking", "Docs")}
     section, fence = None, None
+    section_level = 0
     for line in body.splitlines():
         delimiter = FENCE.fullmatch(line)
         if fence:
@@ -62,14 +63,19 @@ def parse(body):
             continue
         heading = HEADING.fullmatch(line)
         if heading:
-            if len(heading[1]) <= 2:
-                section = heading[2] if heading[1] == "##" and heading[2] in SECTIONS else None
+            level = len(heading[1])
+            title = heading[2].removesuffix(":").rstrip()
+            if level in (2, 3) and title in SECTIONS:
+                section, section_level = title, level
+            elif level <= section_level:
+                section = None
             elif section and meaningful(heading[2]):
                 sections.add(section)
             continue
         field = METADATA.fullmatch(line)
         if field:
-            metadata[field[1]].append(field[2].strip())
+            name = "UAT" if field[1].casefold() == "uat" else field[1]
+            metadata[name].append(field[2].strip())
             continue
         if not line.lstrip().startswith(">"):
             prose = re.sub(r"(`+).*?\1", "", line)

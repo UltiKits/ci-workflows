@@ -39,6 +39,28 @@ class PrSpecTest(unittest.TestCase):
         body = body.replace("https://example.org/guide", "none")
         self.assertEqual([], self.validate(body).errors)
 
+    def test_common_markdown_and_metadata_variants(self):
+        for original, replacement in (
+            ("UAT: not required — CI only", "uat: Not Required – CI only"),
+            ("UAT: not required — CI only", "UAT: Required – Changes login"),
+            ("Docs: https://example.org/guide", "Docs: None"),
+            ("Docs: https://example.org/guide", "Docs: owner/repo#42"),
+            ("## Tests", "## Tests:"),
+            ("## Tests", "### Tests"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.assertIn(original, BODY)
+                self.assertEqual([], self.validate(BODY.replace(original, replacement)).errors)
+
+    def test_level_three_sections_do_not_supply_content_for_each_other(self):
+        body = BODY.replace("## Threat model", "### Threat model").replace("## Tests", "### Tests")
+        body = body.replace("Read-only access to pull request metadata.", "")
+        self.assertEqual(["Threat model"], self.validate(body).errors)
+
+    def test_unclosed_comment_is_stripped_only_to_end_of_line(self):
+        self.assertEqual([], self.validate("<!-- stray opener\n" + BODY).errors)
+        self.assertEqual(["Issue"], self.validate(BODY.replace("Closes #42", "<!-- Closes #42")).errors)
+
     def test_each_section_must_have_content(self):
         for text, heading in (
             ("Add a pull request check.", "What and why"),

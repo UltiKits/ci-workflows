@@ -15,6 +15,8 @@ EXPECTED = (38, 29)
 CHECK = "PR spec / Validate"
 GITHUB_ACTIONS_APP = 15368
 CALLER = ".github/workflows/pr-spec.yml"
+LOCAL_TEMPLATE = ".github/pull_request_template.md"
+KEEP_TEMPLATE = {".github", "UltiTools-Reborn", "UltiTools-Dev-Doc"}
 BRANCH = "chore/pr-spec-check"
 TITLE = "Adopt the PR spec check"
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,12 +31,12 @@ class GitHub:
     def __init__(self, apply):
         self.apply = apply
 
-    def request(self, path, *, method="GET", payload=None, pages=False, missing=()):
+    def request(self, path, *, method="GET", payload=None, pages=False, items="", missing=()):
         if method != "GET" and not self.apply:
             raise RolloutError(f"Dry run refused {method} {path}")
         command = ["gh", "api", "--hostname", "github.com", "--method", method, path]
         if pages:
-            command.extend(["--paginate", "--jq", ".[]"])
+            command.extend(["--paginate", "--jq", f".{items}[]"])
         if payload is not None:
             command.extend(["--input", "-"])
         result = subprocess.run(command, input=json.dumps(payload) if payload is not None else "",
@@ -89,14 +91,19 @@ def inventory(api):
     return included
 
 
-def caller_pr_body(issue):
+def caller_pr_body(issue, remove_template=False):
+    cleanup = (f" Remove `{LOCAL_TEMPLATE}` so GitHub uses the organization default PR template."
+               if remove_template else "")
     return f"""Closes #{issue}
 
 ## What and why
-Run the shared PR spec check so contributors can see which PR details are missing.
+Run the shared PR spec check so contributors can see which PR details are missing.{cleanup}
 
 ## Threat model
-Pull request text is untrusted data. The job uses read-only permissions and runs only the shared workflow code, not code from the pull request.
+Pull request text is untrusted data. The shared validator uses read-only permissions and treats the body as data.
+
+### Known limitation
+A PR can change `{CALLER}` and spoof the required check. Once the check is required, maintainers must reject any PR that changes this file. Enforcing the workflow with an organization-level workflows ruleset requires a paid GitHub plan and is outside this rollout.
 
 ## Tests
 The shared workflow's PR spec and rollout unit tests exercise the validator and the generated PR body.
@@ -107,13 +114,13 @@ Docs: none
 """
 
 
-def contents(api, repo, branch):
+def contents(api, repo, branch, path=CALLER):
     query = urlencode({"ref": branch})
-    entry = api.request(endpoint(repo, f"contents/{CALLER}?{query}"), missing=(404,))
+    entry = api.request(endpoint(repo, f"contents/{path}?{query}"), missing=(404,))
     if entry is None:
         return None, None
     if not isinstance(entry, dict) or entry.get("type") != "file" or entry.get("encoding") != "base64":
-        raise RolloutError(f"{repo['full_name']}:{branch}: {CALLER} is not a regular file")
+        raise RolloutError(f"{repo['full_name']}:{branch}: {path} is not a regular file")
     return base64.b64decode(entry["content"]), entry["sha"]
 
 
@@ -121,13 +128,18 @@ def branch_ref(api, repo, branch):
     return api.request(endpoint(repo, f"git/ref/heads/{quote(branch)}"), missing=(404,))
 
 
-def open_issue(api, repo):
-    payload = {"title": TITLE, "body": "Add the shared PR spec workflow to validate PR bodies, "
-                                      "with diagnostics in GitHub Actions and a read-only token."}
+def caller_issue_title(repo, target):
+    return TITLE if target == repo["default_branch"] else f"{TITLE} on {target}"
+
+
+def open_issue(api, repo, target):
+    title = caller_issue_title(repo, target)
+    payload = {"title": title, "body": f"Add the shared PR spec workflow to `{target}` to validate PR bodies, "
+                                       "with diagnostics in GitHub Actions and a read-only token."}
     issues = api.request(endpoint(repo, "issues?state=open&per_page=100"), pages=True)
-    matches = [issue for issue in issues if issue["title"] == TITLE and "pull_request" not in issue]
+    matches = [issue for issue in issues if issue["title"] == title and "pull_request" not in issue]
     if len(matches) > 1:
-        raise RolloutError(f"{repo['full_name']}: multiple open issues titled {TITLE!r}")
+        raise RolloutError(f"{repo['full_name']}: multiple open issues titled {title!r}")
     if matches:
         print(f"  Reuse issue #{matches[0]['number']}")
         return matches[0]["number"]
@@ -136,41 +148,53 @@ def open_issue(api, repo):
     return issue["number"]
 
 
-def apply_caller(api, repo, template, default_branch):
-    base = branch_ref(api, repo, default_branch)
+def caller_branch(repo, target):
+    return BRANCH if target == repo["default_branch"] else f"{BRANCH}-{target}"
+
+
+def apply_caller(api, repo, template, target, remove_template=False):
+    base = branch_ref(api, repo, target)
     if base is None:
-        raise RolloutError(f"{repo['full_name']}: default branch was not found")
+        raise RolloutError(f"{repo['full_name']}:{target}: target branch was not found")
     base_sha = base["object"]["sha"]
-    existing = branch_ref(api, repo, BRANCH)
-    query = urlencode({"state": "open", "head": f"{ORGANIZATION}:{BRANCH}", "per_page": 100})
+    branch = caller_branch(repo, target)
+    existing = branch_ref(api, repo, branch)
+    query = urlencode({"state": "open", "head": f"{ORGANIZATION}:{branch}", "per_page": 100})
     pulls = api.request(endpoint(repo, f"pulls?{query}"), pages=True)
-    branch_content, blob_sha = contents(api, repo, BRANCH) if existing else (None, None)
+    ref = existing["object"]["sha"] if existing else base_sha
+    branch_content, blob_sha = contents(api, repo, ref)
+    template_sha = contents(api, repo, ref, LOCAL_TEMPLATE)[1] if remove_template else None
+    if existing and ref != base_sha:
+        comparison = api.request(endpoint(repo, f"compare/{base_sha}...{ref}"))
+        allowed = {CALLER: {"added", "modified"} if branch_content == template else set()}
+        if remove_template:
+            allowed[LOCAL_TEMPLATE] = {"removed"}
+        if (not 0 < comparison["ahead_by"] <= len(allowed) or not comparison["files"]
+                or any(entry["status"] not in allowed.get(entry["filename"], ())
+                       for entry in comparison["files"])):
+            raise RolloutError(f"{repo['full_name']}: existing branch {branch} contains unrelated changes")
     if pulls:
         if (len(pulls) == 1 and pulls[0]["title"] == TITLE
-                and pulls[0]["base"]["ref"] == default_branch and branch_content == template):
+                and pulls[0]["base"]["ref"] == target and branch_content == template and template_sha is None):
             print(f"  Reuse {pulls[0]['html_url']}")
             return
-        raise RolloutError(f"{repo['full_name']}: an open PR already uses {BRANCH} with different content or metadata")
-    if existing and existing["object"]["sha"] != base_sha:
-        if branch_content != template:
-            raise RolloutError(f"{repo['full_name']}: existing branch {BRANCH} has diverged; refusing to overwrite it")
-        comparison = api.request(endpoint(repo, f"compare/{base_sha}...{existing['object']['sha']}"))
-        if (comparison["ahead_by"] != 1 or len(comparison["files"]) != 1
-                or comparison["files"][0]["filename"] != CALLER):
-            raise RolloutError(f"{repo['full_name']}: existing branch {BRANCH} contains unrelated changes")
+        raise RolloutError(f"{repo['full_name']}: an open PR already uses {branch} with different content or metadata")
 
-    issue = open_issue(api, repo)
+    issue = open_issue(api, repo, target)
     if not existing:
-        api.request(endpoint(repo, "git/refs"), method="POST", payload={"ref": f"refs/heads/{BRANCH}", "sha": base_sha})
-        _, blob_sha = contents(api, repo, BRANCH)
+        api.request(endpoint(repo, "git/refs"), method="POST", payload={"ref": f"refs/heads/{branch}", "sha": base_sha})
     if branch_content != template:
-        payload = {"message": "ci: adopt the shared PR spec check", "branch": BRANCH,
+        payload = {"message": "ci: adopt the shared PR spec check", "branch": branch,
                    "content": base64.b64encode(template).decode("ascii")}
         if blob_sha:
             payload["sha"] = blob_sha
         api.request(endpoint(repo, f"contents/{CALLER}"), method="PUT", payload=payload)
+    if template_sha is not None:
+        api.request(endpoint(repo, f"contents/{LOCAL_TEMPLATE}"), method="DELETE", payload={
+            "message": "ci: use the organization PR template", "branch": branch, "sha": template_sha,
+        })
     pr = api.request(endpoint(repo, "pulls"), method="POST", payload={
-        "title": TITLE, "body": caller_pr_body(issue), "head": BRANCH, "base": default_branch,
+        "title": TITLE, "body": caller_pr_body(issue, remove_template), "head": branch, "base": target,
     })
     print(f"  Opened {pr['html_url']}")
 
@@ -179,17 +203,26 @@ def callers(api, repositories, template):
     disabled = [repo["full_name"] for repo in repositories if not repo["has_issues"]]
     if disabled:
         raise RolloutError(f"Issue creation is disabled for {', '.join(disabled)}; confirm the rollout scope.")
+    removals = 0
     for repo in repositories:
-        default_branch = repo["default_branch"]
-        current, _ = contents(api, repo, default_branch)
-        if current == template:
-            print(f"{repo['full_name']}:{default_branch}: caller already matches")
-        elif not api.apply:
-            print(f"{repo['full_name']}:{default_branch}: would ensure issue {TITLE!r}, "
-                  f"commit {CALLER} on {BRANCH}, and open a PR to {default_branch}")
-        else:
-            print(f"{repo['full_name']}:{default_branch}: adopting caller")
-            apply_caller(api, repo, template, default_branch)
+        for target in target_branches(repo):
+            current, _ = contents(api, repo, target)
+            remove_template = (repo["name"] not in KEEP_TEMPLATE
+                               and contents(api, repo, target, LOCAL_TEMPLATE)[1] is not None)
+            removals += remove_template
+            if current == template and not remove_template:
+                print(f"{repo['full_name']}:{target}: caller already matches")
+            elif not api.apply:
+                changes = [f"commit {CALLER}"] if current != template else []
+                if remove_template:
+                    changes.append(f"delete {LOCAL_TEMPLATE}")
+                print(f"{repo['full_name']}:{target}: would ensure issue {caller_issue_title(repo, target)!r}, "
+                      f"{' and '.join(changes)} on {caller_branch(repo, target)}, and open a PR to {target}")
+            else:
+                print(f"{repo['full_name']}:{target}: adopting caller")
+                apply_caller(api, repo, template, target, remove_template)
+    if not api.apply:
+        print(f"Local PR templates to remove: {removals}")
 
 
 def target_branches(repo):
@@ -288,19 +321,39 @@ def backup(api, repositories, directory):
         print(f"{repo['full_name']}: exported {path}")
 
 
+def has_successful_check(api, repo):
+    query = urlencode({"event": "pull_request", "status": "success", "per_page": 100})
+    runs = api.request(endpoint(repo, f"actions/workflows/{Path(CALLER).name}/runs?{query}"),
+                       pages=True, items="workflow_runs", missing=(404,))
+    for run in runs or []:
+        if not any(pr["base"]["ref"] == repo["default_branch"] and pr["base"]["repo"]["id"] == repo["id"]
+                   for pr in run["pull_requests"]):
+            continue
+        path = f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
+        jobs = api.request(endpoint(repo, path), pages=True, items="jobs")
+        if any(job["name"] == CHECK and job["conclusion"] == "success" for job in jobs):
+            return True
+    return False
+
+
 def rulesets(api, repositories, template, evaluate):
     maintainer_id = api.request(f"users/{MAINTAINER}")["id"]
-    actions, missing_callers = [], []
+    actions, problems = [], []
     for repo in repositories:
         details = require_admin(api, repo)
-        for branch in target_branches(details):
-            if not evaluate and contents(api, details, branch)[0] != template:
-                missing_callers.append(f"{repo['full_name']}:{branch}")
+        if not details["has_issues"]:
+            raise RolloutError(f"{repo['full_name']}: issues disabled; no rulesets were changed.")
+        branches = target_branches(details)
+        missing_callers = [branch for branch in branches if contents(api, details, branch)[0] != template]
+        for branch in missing_callers:
+            problems.append(f"{repo['full_name']}:{branch}: matching caller not merged")
+        if details["default_branch"] in missing_callers or not has_successful_check(api, details):
+            problems.append(f"{repo['full_name']}:{details['default_branch']}: no verified successful {CHECK} run")
         listed = ruleset_list(api, repo, parents=False)
         if repo["name"] == "UltiTools-Reborn" and any(item["id"] == 1272375 for item in listed):
             print(f"{repo['full_name']}: leave Main (1272375) in place; overlaps branch and required checks")
         if repo["name"] == "UltiTools-Dev-Doc":
-            for branch in target_branches(details):
+            for branch in branches:
                 if protection(api, repo, branch) is not None:
                     print(f"{repo['full_name']}:{branch}: leave classic protection in place")
         for desired in ruleset_payloads(details, maintainer_id, evaluate=evaluate):
@@ -318,12 +371,12 @@ def rulesets(api, repositories, template, evaluate):
                 print(f"  {json.dumps(desired, ensure_ascii=False)}")
             suffix = f"rulesets/{existing['id']}" if existing else "rulesets"
             actions.append((endpoint(repo, suffix), "PUT" if existing else "POST", desired))
-    if missing_callers:
-        print("Active rulesets require the matching caller to be merged first:")
-        for repo_branch in missing_callers:
-            print(f"  {repo_branch}")
+    if problems:
+        print("Ruleset preflight is not satisfied:")
+        for problem in problems:
+            print(f"  {problem}")
         if api.apply:
-            raise RolloutError("Caller preflight failed; no rulesets were changed.")
+            raise RolloutError("Ruleset preflight failed; no rulesets were changed.")
     if api.apply:
         for path, method, desired in actions:
             api.request(path, method=method, payload=desired)

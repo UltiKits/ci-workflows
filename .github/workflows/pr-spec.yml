@@ -14,7 +14,7 @@ jobs:
       - name: Check out the reusable workflow source
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: UltiKits/ci-workflows
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
       - name: Validate the pull request body
