@@ -118,10 +118,11 @@ Docs: none
 
 ### Known limitation
 
-A PR can change its repository's `.github/workflows/pr-spec.yml` and spoof
-`PR spec / Validate`. After rollout, maintainers must reject any PR that
-changes this file, even if the check is green. An organization-level workflows
-ruleset requires a paid GitHub plan and is outside this rollout.
+In repositories that use the caller, a PR can change its
+`.github/workflows/pr-spec.yml` and spoof `PR spec / Validate`. After rollout,
+maintainers must reject any PR that changes that caller, even if the check is
+green. An organization-level workflows ruleset requires a paid GitHub plan and
+is outside this rollout.
 
 ### Organization rollout
 
@@ -142,14 +143,18 @@ python3 scripts/rollout/rollout.py rulesets
    aligned Reborn and Dev-Doc templates are preserved.
    The token must be able to write workflow files, issues, and PRs. `UltiCore`
    is excluded because issues are disabled; the expected inventory is 38
-   repositories, 29 of them public.
+   repositories, 29 of them public. `ci-workflows` stays in the inventory for
+   rulesets and backups but is skipped by `callers`: its reusable workflow
+   occupies the caller path.
 2. With repository admin access, apply `backup` to export existing rulesets
    and classic branch protection to a new backup directory. Keep the backup
    before applying any rulesets. `--apply backup` writes only local JSON.
-3. Merge the caller onto every protected branch **before** applying `rulesets`.
-   For each repository, the preflight also requires issues to be enabled and a
-   successful `PR spec / Validate` job on a PR targeting the default branch
-   (such as the caller PR itself). GitHub must associate the run with the PR.
+3. On caller repositories, merge the caller onto every protected branch
+   **before** applying `rulesets`. The preflight requires issues to be enabled
+   and, on caller repositories, a successful `PR spec / Validate` job on a PR
+   targeting the default branch (such as the caller PR itself). GitHub must
+   associate the run with the PR. `ci-workflows` retains its merge restriction
+   and branch protections without requiring `PR spec / Validate`.
    `rulesets --evaluate` requests evaluation instead of enforcement and stops
    if GitHub rejects it; it does not fall back to a different mode.
 

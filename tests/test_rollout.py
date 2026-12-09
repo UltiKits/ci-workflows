@@ -105,6 +105,51 @@ class RolloutTest(unittest.TestCase):
         existing["rules"][0]["parameters"]["required_status_checks"][0]["integration_id"] = 99
         self.assertFalse(rollout.same_ruleset(existing, desired))
 
+    def test_workflow_host_keeps_merge_restriction_without_required_status_checks(self):
+        restriction, checks = rollout.ruleset_payloads(repository("ci-workflows"), 123)
+        self.assertEqual("Merge restriction", restriction["name"])
+        self.assertEqual([{"type": "update"}], restriction["rules"])
+        self.assertEqual([{"actor_id": 123, "actor_type": "User", "bypass_mode": "pull_request"}],
+                         restriction["bypass_actors"])
+        self.assertEqual({"deletion", "non_fast_forward", "pull_request"},
+                         {rule["type"] for rule in checks["rules"]})
+
+    def test_callers_skip_the_workflow_host_even_without_its_config(self):
+        host = repository("ci-workflows")
+        other = repository("Active")
+        api = Mock(apply=True)
+        for config in (rollout.CONFIG, {}):
+            with self.subTest(configured=bool(config)), patch.object(rollout, "CONFIG", config), \
+                    patch.object(rollout, "contents", return_value=(None, None)) as contents, \
+                    patch.object(rollout, "apply_caller") as apply_caller, redirect_stdout(StringIO()) as output:
+                rollout.callers(api, [host, other], b"caller")
+                self.assertIn("UltiKits/ci-workflows: skip caller", output.getvalue())
+                self.assertTrue(all(call.args[1] == other for call in contents.call_args_list))
+                apply_caller.assert_called_once_with(api, other, b"caller", "main", False)
+
+    def test_apply_caller_refuses_direct_calls_for_the_workflow_host(self):
+        api = Mock(apply=True)
+        api.request.side_effect = AssertionError("caller guard must run before any API request")
+        with self.assertRaisesRegex(rollout.RolloutError, "hosts the reusable workflow"):
+            rollout.apply_caller(api, repository("ci-workflows"), b"caller", "main")
+        api.request.assert_not_called()
+
+    def test_rulesets_do_not_require_caller_evidence_for_the_workflow_host(self):
+        repo = repository("ci-workflows")
+        api = Mock(apply=True)
+        api.request.return_value = {"id": 42}
+        with patch.object(rollout, "require_admin", return_value=repo), \
+                patch.object(rollout, "contents", return_value=(b"reusable", "sha")) as contents, \
+                patch.object(rollout, "has_successful_check", return_value=False) as successful_check, \
+                patch.object(rollout, "ruleset_list", return_value=[]), redirect_stdout(StringIO()):
+            rollout.rulesets(api, [repo], b"caller", evaluate=False)
+        contents.assert_not_called()
+        successful_check.assert_not_called()
+        self.assertEqual(["Merge restriction", "Required checks"], [
+            call.kwargs["payload"]["name"] for call in api.request.call_args_list
+            if call.kwargs.get("method") == "POST"
+        ])
+
     def test_rollout_pr_body_passes_checker(self):
         result = check(rollout.caller_pr_body(42), "maintainer", lambda number: {"state": "open"})
         self.assertEqual([], result.errors)
