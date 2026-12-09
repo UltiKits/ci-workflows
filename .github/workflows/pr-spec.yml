@@ -1,0 +1,23 @@
+name: PR spec (reusable)
+on:
+  workflow_call:
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the reusable workflow source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: UltiKits/ci-workflows
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Validate the pull request body
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/pr_spec.py

@@ -9,3 +9,13 @@ jobs:
     with:
       needs-nms: false
       working-directory: selftest-fixture
+  pr-spec-tests:
+    name: PR spec and rollout unit tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -v

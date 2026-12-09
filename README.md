@@ -66,6 +66,103 @@ jobs:
 
 ---
 
+## PR Spec Check
+
+Copy [`callers/pr-spec.yml`](callers/pr-spec.yml) to `.github/workflows/pr-spec.yml`.
+The required GitHub Actions check context is **`PR spec / Validate`**. Keep the
+caller job name (`PR spec`) and the reusable job name (`Validate`) unchanged.
+The caller uses `@main`; the reusable job checks out the exact commit of
+`UltiKits/ci-workflows` that defines the running workflow. The validator uses
+Python's standard library so it can be tested locally without installing
+dependencies. Run `python3 -B -m unittest discover -s tests`.
+
+The body must contain a local closing reference to at least one **open issue**
+(not a PR or a cross-repository reference), three non-empty sections (`##` or
+`###`, with an optional trailing colon), and one line for each of `UAT`,
+`Breaking`, and `Docs`. For example:
+
+```markdown
+Closes #123
+
+## What and why
+Run the shared check so contributors see missing PR details early.
+
+## Threat model
+PR text is untrusted data. The shared validator treats it as data.
+
+## Tests
+Ran the PR spec unit tests; all passed.
+
+UAT: not required — CI metadata only; proved by the PR spec unit tests.
+Breaking: none
+Docs: none
+```
+
+- `Closes`, `Fixes`, and `Resolves` are case-insensitive. Closing an issue on
+  merge still follows GitHub's default-branch behavior.
+- `UAT` must say `required` or `not required` (case-insensitive), followed by
+  `—`, `–`, or `-` and a reason.
+- `Breaking` takes `none` or an explanation. `Docs` takes `none`
+  (case-insensitive), an HTTP(S) link, or `owner/repo#123`. HTML comments,
+  template placeholders, and declarations in code examples do not satisfy
+  the fields. An unclosed `<!--` is stripped only to the end of its line.
+  The check verifies presence, not the quality of explanations or whether a
+  documentation link resolves.
+- Drafts are checked. Only PRs authored by `dependabot[bot]` or `renovate[bot]`
+  are exempt. The exemption is recorded in the check summary.
+- The default caller uses a read-only token and reports failures with error
+  annotations and a job summary. It does not post comments. A comment-writing
+  variant would require `pull-requests: write` and still could not write on
+  ordinary fork PRs; no such variant is included. Fork runs remain subject to
+  repository Actions policies, including any required maintainer approval.
+
+### Known limitation
+
+A PR can change its repository's `.github/workflows/pr-spec.yml` and spoof
+`PR spec / Validate`. After rollout, maintainers must reject any PR that
+changes this file, even if the check is green. An organization-level workflows
+ruleset requires a paid GitHub plan and is outside this rollout.
+
+### Organization rollout
+
+Use Python 3.10+ and an authenticated `gh` CLI. Every command defaults to a
+read-only dry run; place `--apply` **before** the command to make changes.
+
+```sh
+python3 scripts/rollout/rollout.py callers
+python3 scripts/rollout/rollout.py backup ./ruleset-backup
+python3 scripts/rollout/rollout.py rulesets
+```
+
+1. After the shared workflow and organization default PR template are merged,
+   apply `callers` to open caller PRs. It creates or reuses tracking issues and
+   does not merge any PRs. Dev-Doc gets separate PRs to `master` and `alpha`.
+   The dry run lists local PR templates that the caller PRs will remove so
+   the organization default takes effect. The organization template and the
+   aligned Reborn and Dev-Doc templates are preserved.
+   The token must be able to write workflow files, issues, and PRs. `UltiCore`
+   is excluded because issues are disabled; the expected inventory is 38
+   repositories, 29 of them public.
+2. With repository admin access, apply `backup` to export existing rulesets
+   and classic branch protection to a new backup directory. Keep the backup
+   before applying any rulesets. `--apply backup` writes only local JSON.
+3. Merge the caller onto every protected branch **before** applying `rulesets`.
+   For each repository, the preflight also requires issues to be enabled and a
+   successful `PR spec / Validate` job on a PR targeting the default branch
+   (such as the caller PR itself). GitHub must associate the run with the PR.
+   `rulesets --evaluate` requests evaluation instead of enforcement and stops
+   if GitHub rejects it; it does not fall back to a different mode.
+
+Only public repositories receive rulesets. The separate merge-restriction
+ruleset allows `wisdommen` to bypass updates through a PR, not a direct push.
+The required-checks ruleset has no bypass actors. Extra contexts are listed in
+[`scripts/rollout/config.json`](scripts/rollout/config.json). Existing rulesets
+and classic branch protection are not removed. Runs with matching named
+rulesets or caller PRs do not recreate them; if an apply is interrupted,
+inspect the reported operations before rerunning.
+
+---
+
 ## Workflow Inputs Reference
 
 | Input | Type | Default | Description |
