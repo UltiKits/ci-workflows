@@ -247,7 +247,7 @@ class RolloutTest(unittest.TestCase):
         api = Mock(apply=False)
         api.request.side_effect = [
             [run],
-            [{"base": {"ref": "master", "repo": {"id": 1234}}}],
+            [{"base": {"ref": "master", "repo": {"id": 1234}}, "head": {"sha": head_sha}}],
             [{"name": "PR spec / Validate", "conclusion": "success"}],
         ]
         self.assertTrue(rollout.has_successful_check(api, repo))
@@ -262,14 +262,39 @@ class RolloutTest(unittest.TestCase):
         head_sha = "26a198a38ec264d0288f04677d778b3bb583b50b"
         run = {"id": 4, "run_attempt": 2, "head_sha": head_sha, "pull_requests": []}
         unrelated_prs = [
-            {"base": {"ref": "alpha", "repo": {"id": 1234}}},
-            {"base": {"ref": "master", "repo": {"id": 5678}}},
+            {"base": {"ref": "alpha", "repo": {"id": 1234}}, "head": {"sha": head_sha}},
+            {"base": {"ref": "master", "repo": {"id": 5678}}, "head": {"sha": head_sha}},
         ]
         api = Mock(apply=False)
         api.request.side_effect = [[run], unrelated_prs]
         self.assertFalse(rollout.has_successful_check(api, repo))
         self.assertEqual(2, api.request.call_count)
         self.assertIn(f"commits/{head_sha}/pulls?", api.request.call_args.args[0])
+
+    def test_successful_check_rejects_a_commit_pr_with_a_different_head(self):
+        repo = repository("UltiTools-Dev-Doc", default_branch="master")
+        run = {"id": 4, "run_attempt": 1, "head_sha": "validated-sha", "pull_requests": []}
+        associated_prs = [
+            {"base": {"ref": "alpha", "repo": {"id": 1234}}, "head": {"sha": "validated-sha"}},
+            {"base": {"ref": "master", "repo": {"id": 1234}}, "head": {"sha": "release-sha"}},
+        ]
+        api = Mock(apply=False)
+        api.request.side_effect = [[run], associated_prs, [{"name": "PR spec / Validate", "conclusion": "success"}]]
+        self.assertFalse(rollout.has_successful_check(api, repo))
+        self.assertEqual(2, api.request.call_count)
+
+    def test_successful_check_continues_after_an_unavailable_commit_lookup(self):
+        repo = repository("UltiMenu", default_branch="master")
+        unavailable = {"id": 4, "head_sha": "unavailable-sha", "pull_requests": []}
+        eligible = {"id": 5, "run_attempt": 1,
+                    "pull_requests": [{"base": {"ref": "master", "repo": {"id": 1234}}}]}
+        api = Mock(apply=False)
+        api.request.side_effect = [[unavailable, eligible], None,
+                                   [{"name": "PR spec / Validate", "conclusion": "success"}]]
+        self.assertTrue(rollout.has_successful_check(api, repo))
+        _, commit_pulls, jobs = api.request.call_args_list
+        self.assertEqual((404, 422), commit_pulls.kwargs["missing"])
+        self.assertIn("runs/5/", jobs.args[0])
 
 
 if __name__ == "__main__":

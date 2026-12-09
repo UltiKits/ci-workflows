@@ -346,7 +346,10 @@ def has_successful_check(api, repo):
     for run in runs or []:
         pull_requests = run["pull_requests"]
         if not pull_requests:
-            pull_requests = api.request(endpoint(repo, f"commits/{run['head_sha']}/pulls?per_page=100"), pages=True)
+            head_sha = run["head_sha"]
+            associated_prs = api.request(endpoint(repo, f"commits/{head_sha}/pulls?per_page=100"),
+                                         pages=True, missing=(404, 422))
+            pull_requests = [pr for pr in associated_prs or [] if pr["head"]["sha"] == head_sha]
         if not any(pr["base"]["ref"] == repo["default_branch"] and pr["base"]["repo"]["id"] == repo["id"]
                    for pr in pull_requests):
             continue
