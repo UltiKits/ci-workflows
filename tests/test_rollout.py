@@ -225,7 +225,6 @@ class RolloutTest(unittest.TestCase):
         repo = repository("UltiTools-Dev-Doc", default_branch="master")
         api = Mock(apply=True)
         other_branch = {"id": 1, "pull_requests": [{"base": {"ref": "alpha", "repo": {"id": 1234}}}]}
-        no_pr = {"id": 2, "pull_requests": []}
         default = {"id": 3, "run_attempt": 1,
                    "pull_requests": [{"base": {"ref": "master", "repo": {"id": 1234}}}]}
         almost = [{"name": "PR spec / Validate", "conclusion": "skipped"},
@@ -234,12 +233,43 @@ class RolloutTest(unittest.TestCase):
                                                             "conclusion": "success"}], True)):
             with self.subTest(expected=expected):
                 api.reset_mock()
-                api.request.side_effect = [[other_branch, no_pr, default], jobs]
+                api.request.side_effect = [[other_branch, default], jobs]
                 self.assertEqual(expected, rollout.has_successful_check(api, repo))
                 runs, job_list = api.request.call_args_list
                 self.assertIn("actions/workflows/pr-spec.yml/runs?", runs.args[0])
                 self.assertIn("event=pull_request", runs.args[0])
                 self.assertIn("runs/3/", job_list.args[0])
+
+    def test_successful_check_recovers_the_pr_from_the_run_head_commit(self):
+        repo = repository("UltiMenu", default_branch="master")
+        head_sha = "26a198a38ec264d0288f04677d778b3bb583b50b"
+        run = {"id": 4, "run_attempt": 2, "head_sha": head_sha, "pull_requests": []}
+        api = Mock(apply=False)
+        api.request.side_effect = [
+            [run],
+            [{"base": {"ref": "master", "repo": {"id": 1234}}}],
+            [{"name": "PR spec / Validate", "conclusion": "success"}],
+        ]
+        self.assertTrue(rollout.has_successful_check(api, repo))
+        _, commit_pulls, jobs = api.request.call_args_list
+        self.assertEqual(f"repos/UltiKits/UltiMenu/commits/{head_sha}/pulls?per_page=100",
+                         commit_pulls.args[0])
+        self.assertTrue(commit_pulls.kwargs["pages"])
+        self.assertIn("runs/4/attempts/2/jobs?", jobs.args[0])
+
+    def test_successful_check_rejects_unrelated_prs_found_via_commit(self):
+        repo = repository("UltiMenu", default_branch="master")
+        head_sha = "26a198a38ec264d0288f04677d778b3bb583b50b"
+        run = {"id": 4, "run_attempt": 2, "head_sha": head_sha, "pull_requests": []}
+        unrelated_prs = [
+            {"base": {"ref": "alpha", "repo": {"id": 1234}}},
+            {"base": {"ref": "master", "repo": {"id": 5678}}},
+        ]
+        api = Mock(apply=False)
+        api.request.side_effect = [[run], unrelated_prs]
+        self.assertFalse(rollout.has_successful_check(api, repo))
+        self.assertEqual(2, api.request.call_count)
+        self.assertIn(f"commits/{head_sha}/pulls?", api.request.call_args.args[0])
 
 
 if __name__ == "__main__":
