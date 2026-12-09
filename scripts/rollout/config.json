@@ -1,0 +1,22 @@
+{
+  "UltiTools-Reborn": {
+    "checks": ["🧪 Test & Coverage", "Release tooling regression suites"]
+  },
+  "UltiTools-Dev-Doc": {
+    "extra_branches": ["alpha"],
+    "checks": [
+      "Site builds with dead-link checking",
+      "Bilingual page tree and sidebar coverage",
+      "Custom-block prose length (AGENTS.md)",
+      "Archived pages include frozen examples only",
+      "Javadoc palette contrast (WCAG)",
+      "Sidebar and nav link targets resolve",
+      "Site builds with alpha injection",
+      "Alpha builds on master's toolchain",
+      "Pages build command exists on both branches",
+      "Version names sort numerically",
+      "Root-level docs are reachable from README",
+      "Config typechecks clean"
+    ]
+  }
+}
