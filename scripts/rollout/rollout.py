@@ -344,8 +344,14 @@ def has_successful_check(api, repo):
     runs = api.request(endpoint(repo, f"actions/workflows/{Path(CALLER).name}/runs?{query}"),
                        pages=True, items="workflow_runs", missing=(404,))
     for run in runs or []:
+        pull_requests = run["pull_requests"]
+        if not pull_requests:
+            head_sha = run["head_sha"]
+            associated_prs = api.request(endpoint(repo, f"commits/{head_sha}/pulls?per_page=100"),
+                                         pages=True, missing=(404, 422))
+            pull_requests = [pr for pr in associated_prs or [] if pr["head"]["sha"] == head_sha]
         if not any(pr["base"]["ref"] == repo["default_branch"] and pr["base"]["repo"]["id"] == repo["id"]
-                   for pr in run["pull_requests"]):
+                   for pr in pull_requests):
             continue
         path = f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"
         jobs = api.request(endpoint(repo, path), pages=True, items="jobs")
