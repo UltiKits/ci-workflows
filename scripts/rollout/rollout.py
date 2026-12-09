@@ -9,6 +9,7 @@ from urllib.parse import quote, urlencode
 
 
 ORGANIZATION = "UltiKits"
+WORKFLOW_HOST = f"{ORGANIZATION}/ci-workflows"
 MAINTAINER = "wisdommen"
 EXCLUDED = {"ultitools-kotlin": "excluded by rollout scope", "UltiCore": "issues disabled"}
 EXPECTED = (38, 29)
@@ -53,6 +54,10 @@ class GitHub:
 
 def endpoint(repo, suffix):
     return f"repos/{repo['full_name']}/{suffix}"
+
+
+def is_workflow_host(repo):
+    return repo["full_name"].casefold() == WORKFLOW_HOST.casefold()
 
 
 def filter_repositories(repositories, has_commit):
@@ -153,6 +158,8 @@ def caller_branch(repo, target):
 
 
 def apply_caller(api, repo, template, target, remove_template=False):
+    if is_workflow_host(repo):
+        raise RolloutError(f"{repo['full_name']} hosts the reusable workflow; refusing to write a caller.")
     base = branch_ref(api, repo, target)
     if base is None:
         raise RolloutError(f"{repo['full_name']}:{target}: target branch was not found")
@@ -200,11 +207,20 @@ def apply_caller(api, repo, template, target, remove_template=False):
 
 
 def callers(api, repositories, template):
-    disabled = [repo["full_name"] for repo in repositories if not repo["has_issues"]]
+    targets = []
+    for repo in repositories:
+        exclusion = CONFIG.get(repo["name"], {}).get("caller_exclusion")
+        if is_workflow_host(repo):
+            exclusion = exclusion or "hosts the reusable workflow"
+        if exclusion:
+            print(f"{repo['full_name']}: skip caller ({exclusion})")
+        else:
+            targets.append(repo)
+    disabled = [repo["full_name"] for repo in targets if not repo["has_issues"]]
     if disabled:
         raise RolloutError(f"Issue creation is disabled for {', '.join(disabled)}; confirm the rollout scope.")
     removals = 0
-    for repo in repositories:
+    for repo in targets:
         for target in target_branches(repo):
             current, _ = contents(api, repo, target)
             remove_template = (repo["name"] not in KEEP_TEMPLATE
@@ -256,13 +272,15 @@ def ruleset_payloads(repo, user_id, evaluate=False):
             "required_review_thread_resolution": False,
             "required_reviewers": [],
         }},
-        {"type": "required_status_checks", "parameters": {
+    ])
+    contexts = ([] if is_workflow_host(repo) else [CHECK]) + settings.get("checks", [])
+    if contexts:
+        required["rules"].append({"type": "required_status_checks", "parameters": {
             "do_not_enforce_on_create": False,
             "strict_required_status_checks_policy": False,
             "required_status_checks": [{"context": context, "integration_id": GITHUB_ACTIONS_APP}
-                                       for context in [CHECK, *settings.get("checks", [])]],
-        }},
-    ])
+                                       for context in contexts],
+        }})
     return restriction, required
 
 
@@ -344,11 +362,12 @@ def rulesets(api, repositories, template, evaluate):
         if not details["has_issues"]:
             raise RolloutError(f"{repo['full_name']}: issues disabled; no rulesets were changed.")
         branches = target_branches(details)
-        missing_callers = [branch for branch in branches if contents(api, details, branch)[0] != template]
-        for branch in missing_callers:
-            problems.append(f"{repo['full_name']}:{branch}: matching caller not merged")
-        if details["default_branch"] in missing_callers or not has_successful_check(api, details):
-            problems.append(f"{repo['full_name']}:{details['default_branch']}: no verified successful {CHECK} run")
+        if not is_workflow_host(details):
+            missing_callers = [branch for branch in branches if contents(api, details, branch)[0] != template]
+            for branch in missing_callers:
+                problems.append(f"{repo['full_name']}:{branch}: matching caller not merged")
+            if details["default_branch"] in missing_callers or not has_successful_check(api, details):
+                problems.append(f"{repo['full_name']}:{details['default_branch']}: no verified successful {CHECK} run")
         listed = ruleset_list(api, repo, parents=False)
         if repo["name"] == "UltiTools-Reborn" and any(item["id"] == 1272375 for item in listed):
             print(f"{repo['full_name']}: leave Main (1272375) in place; overlaps branch and required checks")
