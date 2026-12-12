@@ -28,12 +28,13 @@ def decide(pull, reviews):
 
 class GitHub:
     def __init__(self, repository, token):
-        self.base = f"https://api.github.com/repos/{repository}/"
+        self.repository = repository
         self.token = token
 
     def request(self, path, payload=None):
         request = urllib.request.Request(
-            self.base + path, data=json.dumps(payload).encode() if payload is not None else None,
+            f"https://api.github.com/repos/{self.repository}/{path}",
+            data=json.dumps(payload).encode() if payload is not None else None,
             headers={"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
                      "User-Agent": "UltiKits-owner-approval"},
         )
@@ -50,46 +51,43 @@ class GitHub:
             page += 1
 
 
-def evaluate(api, event_pull, sha):
+def evaluate(api, sha):
     """Judge every open pull request at this commit, because they all share its status."""
-    pulls = {pull["number"]: pull for pull in api.pages("pulls?state=open") if pull["head"]["sha"] == sha}
-    if event_pull and (event_pull["state"] == "open" or not pulls):
-        pulls[event_pull["number"]] = event_pull
+    pulls = [pull for pull in api.pages("pulls?state=open") if pull["head"]["sha"] == sha]
+    if not pulls:
+        pulls = [pull for pull in api.pages(f"commits/{sha}/pulls")
+                 if pull["head"]["sha"] == sha and pull["base"]["repo"]["full_name"] == api.repository]
     results = []
-    for number, pull in sorted(pulls.items()):
-        reviews = [] if is_owner(pull["user"]) else list(api.pages(f"pulls/{number}/reviews"))
-        results.append((number, *decide(pull, reviews)))
-        print(f"#{number}: {results[-1][1]} ({results[-1][2]})")
-    waiting = [result for result in results if result[1] != "success"]
+    for pull in pulls:
+        reviews = [] if is_owner(pull["user"]) else list(api.pages(f"pulls/{pull['number']}/reviews"))
+        results.append(decide(pull, reviews))
+        print(f"#{pull['number']}: {results[-1][0]} ({results[-1][1]})")
+    waiting = [result for result in results if result[0] != "success"]
     return next(iter(waiting or results), None)
 
 
 def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    api = GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
-    run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    # The event only says where to look. Authors, heads, and reviews are read from the API.
-    if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
-        number, sha = None, event["workflow_run"]["head_sha"]
-    else:
-        number, sha = int(event["pull_request"]["number"]), event["pull_request"]["head"]["sha"]
+    repository = os.environ["GITHUB_REPOSITORY"]
+    api = GitHub(repository, os.environ["GH_TOKEN"])
+    # The triggering run may come from a fork. Take only the commit that GitHub recorded for it;
+    # pull requests, authors, and reviews are read from the API.
+    sha = event["workflow_run"]["head_sha"]
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("The event has no valid head commit")
 
     failed = False
     try:
-        event_pull = api.request(f"pulls/{number}") if number else None
-        if event_pull:
-            sha = event_pull["head"]["sha"]
-        result = evaluate(api, event_pull, sha)
+        result = evaluate(api, sha)
         if result is None:
-            print(f"No open pull request has {sha} as its head; nothing to update.")
+            print(f"No pull request has {sha} as its head; nothing to update.")
             return 0
-        state, description = result[1:]
+        state, description = result
     except (OSError, ValueError, KeyError, TypeError) as error:
         # Replace any earlier success: an approval that cannot be verified must not stay green.
         print(f"::error::Could not verify the approval: {type(error).__name__}: {error}")
         state, description, failed = "error", "Could not verify the approval; rerun this job", True
+    run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     try:
         api.request(f"statuses/{sha}", {"state": state, "context": CONTEXT,
                                         "description": description, "target_url": run_url})

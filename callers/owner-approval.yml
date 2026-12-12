@@ -1,13 +1,11 @@
 name: Owner approval
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, closed]
   workflow_run:
-    workflows: [Owner approval review]
+    workflows: [Owner approval signal]
     types: [completed]
 permissions: {}
 concurrency:
-  group: owner-approval-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+  group: owner-approval-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 jobs:
   gate:

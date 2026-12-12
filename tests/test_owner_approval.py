@@ -19,8 +19,9 @@ HEAD = "a" * 40
 OLD = "b" * 40
 
 
-def pull(number=5, user=OTHER, sha=HEAD, state="open"):
-    return {"number": number, "user": user, "state": state, "head": {"sha": sha, "repo": None}}
+def pull(number=5, user=OTHER, sha=HEAD, state="open", repository="UltiKits/Example"):
+    return {"number": number, "user": user, "state": state, "head": {"sha": sha, "repo": None},
+            "base": {"repo": {"full_name": repository}}}
 
 
 def review(state, commit=HEAD, user=OWNER, at=1, **overrides):
@@ -86,9 +87,9 @@ class DecideTest(unittest.TestCase):
 class FakeGitHub:
     """Serves the REST paths the script may use and records the statuses it writes."""
 
-    def __init__(self, pulls=(), reviews=None, fail=(), listed=None):
-        self.pulls = {entry["number"]: entry for entry in pulls}
-        self.listed = [entry for entry in pulls if entry["state"] == "open"] if listed is None else listed
+    def __init__(self, pulls=(), reviews=None, fail=(), associated=None):
+        self.pulls = list(pulls)
+        self.associated = self.pulls if associated is None else associated
         self.reviews = reviews or {}
         self.fail = fail
         self.statuses = []
@@ -101,33 +102,31 @@ class FakeGitHub:
         if request.get_method() == "POST":
             self.statuses.append((path.removeprefix("statuses/"), json.loads(request.data)))
             return StringIO("{}")
-        page = int((re.search(r"[?&]page=(\d+)", path) or [0, 1])[1])
+        page = int(re.search(r"[?&]page=(\d+)", path)[1])
         window = slice((page - 1) * 100, page * 100)
-        if match := re.fullmatch(r"pulls/(\d+)/reviews\?.*", path):
-            return StringIO(json.dumps(self.reviews.get(int(match[1]), [])[window]))
-        if match := re.fullmatch(r"pulls/(\d+)", path):
-            return StringIO(json.dumps(self.pulls[int(match[1])]))
-        if path.startswith("pulls?state=open&"):
-            return StringIO(json.dumps(self.listed[window]))
-        raise AssertionError(f"Unexpected request: {path}")
+        if match := re.match(r"pulls/(\d+)/reviews\?", path):
+            entries = self.reviews.get(int(match[1]), [])
+        elif path.startswith("pulls?state=open&"):
+            entries = [entry for entry in self.pulls if entry["state"] == "open"]
+        elif path.startswith(f"commits/{HEAD}/pulls?"):
+            entries = self.associated
+        else:
+            raise AssertionError(f"Unexpected request: {path}")
+        return StringIO(json.dumps(entries[window]))
 
 
 class MainTest(unittest.TestCase):
-    def run_main(self, github, name="pull_request_target", event=None):
-        if event is None:
-            event = {"pull_request": {"number": 5, "head": {"sha": HEAD}, "user": OWNER}}
+    def run_main(self, github, sha=HEAD, **overrides):
+        event = {"workflow_run": {"head_sha": sha, "pull_requests": [], **overrides}}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "event.json")
             path.write_text(json.dumps(event), encoding="utf-8")
-            environment = {"GITHUB_EVENT_PATH": str(path), "GITHUB_EVENT_NAME": name, "GH_TOKEN": "token",
+            environment = {"GITHUB_EVENT_PATH": str(path), "GH_TOKEN": "token",
                            "GITHUB_REPOSITORY": "UltiKits/Example", "GITHUB_RUN_ID": "99",
                            "GITHUB_SERVER_URL": "https://github.com"}
             with patch.dict("os.environ", environment), redirect_stdout(StringIO()), \
                     patch.object(owner_approval.urllib.request, "urlopen", github):
                 return main()
-
-    def review_event(self, sha=HEAD, **overrides):
-        return {"workflow_run": {"event": "pull_request_review", "head_sha": sha, "pull_requests": [], **overrides}}
 
     def states(self, github):
         return [(sha, payload["state"]) for sha, payload in github.statuses]
@@ -141,15 +140,16 @@ class MainTest(unittest.TestCase):
         self.assertEqual("https://github.com/UltiKits/Example/actions/runs/99", payload["target_url"])
         self.assertLessEqual(len(payload["description"]), 140)
 
-    def test_author_comes_from_the_api_and_not_from_the_event(self):
-        github = FakeGitHub([pull()])
-        self.run_main(github)
+    def test_pull_requests_claimed_by_the_triggering_run_are_ignored(self):
+        github = FakeGitHub([pull(), pull(6, user=OWNER, sha=OLD)])
+        self.run_main(github, pull_requests=[{"number": 6, "user": OWNER}])
         self.assertEqual([(HEAD, "pending")], self.states(github))
 
-    def test_head_comes_from_the_api_and_not_from_the_event(self):
-        github = FakeGitHub([pull(user=OWNER, sha=OLD)])
-        self.run_main(github)
-        self.assertEqual([(OLD, "success")], self.states(github))
+    def test_a_fork_pull_request_is_found_on_a_later_page(self):
+        others = [pull(number, sha=OLD) for number in range(100, 200)]
+        github = FakeGitHub([*others, pull()], {5: [review("APPROVED")]})
+        self.assertEqual(0, self.run_main(github))
+        self.assertEqual([(HEAD, "success")], self.states(github))
 
     def test_an_approval_on_a_later_page_is_found(self):
         noise = [review("COMMENTED", user=OTHER, at=1) for _ in range(100)]
@@ -157,21 +157,15 @@ class MainTest(unittest.TestCase):
         self.run_main(github)
         self.assertEqual([(HEAD, "success")], self.states(github))
 
-    def test_review_event_finds_a_fork_pull_request_by_head_commit(self):
-        others = [pull(number, sha=OLD) for number in range(100, 200)]
-        github = FakeGitHub([*others, pull()], {5: [review("APPROVED")]})
-        self.assertEqual(0, self.run_main(github, "workflow_run", self.review_event()))
-        self.assertEqual([(HEAD, "success")], self.states(github))
-
-    def test_review_event_ignores_the_pull_requests_claimed_by_the_run(self):
-        event = self.review_event(pull_requests=[{"number": 6}])
-        github = FakeGitHub([pull(), pull(6, user=OWNER, sha=OLD)])
-        self.run_main(github, "workflow_run", event)
-        self.assertEqual([(HEAD, "pending")], self.states(github))
-
-    def test_review_event_for_an_outdated_head_writes_nothing(self):
+    def test_an_outdated_head_gets_no_status(self):
         github = FakeGitHub([pull(sha=OLD, user=OWNER)])
-        self.assertEqual(0, self.run_main(github, "workflow_run", self.review_event()))
+        self.assertEqual(0, self.run_main(github))
+        self.assertEqual([], github.statuses)
+
+    def test_an_invalid_head_is_rejected(self):
+        github = FakeGitHub([pull(user=OWNER)])
+        with self.assertRaises(ValueError):
+            self.run_main(github, sha="../issues/1")
         self.assertEqual([], github.statuses)
 
     def test_every_open_pull_request_at_the_commit_must_qualify(self):
@@ -183,32 +177,31 @@ class MainTest(unittest.TestCase):
                 self.run_main(github)
                 self.assertEqual([(HEAD, expected)], self.states(github))
 
-    def test_a_new_pull_request_missing_from_the_listing_is_still_evaluated(self):
-        github = FakeGitHub([pull()], listed=[pull(6, user=OWNER)])
-        self.run_main(github)
-        self.assertEqual([(HEAD, "pending")], self.states(github))
-
     def test_a_closed_pull_request_no_longer_holds_back_its_siblings(self):
         github = FakeGitHub([pull(5, state="closed"), pull(6, user=OWNER)])
         self.run_main(github)
         self.assertEqual([(HEAD, "success")], self.states(github))
 
     def test_a_closed_pull_request_alone_is_evaluated(self):
-        github = FakeGitHub([pull(5, user=OWNER, state="closed")])
-        self.run_main(github)
-        self.assertEqual([(HEAD, "success")], self.states(github))
+        # Merging the pull request that adds the callers is the first proof that they work.
+        for user, expected in ((OWNER, "success"), (OTHER, "pending")):
+            with self.subTest(expected=expected):
+                github = FakeGitHub([pull(user=user, state="closed")])
+                self.run_main(github)
+                self.assertEqual([(HEAD, expected)], self.states(github))
+
+    def test_closed_pull_requests_elsewhere_do_not_count(self):
+        for associated in ([pull(user=OWNER, state="closed", repository="Other/Example")],
+                           [pull(user=OWNER, state="closed", sha=OLD)]):
+            github = FakeGitHub(associated=associated)
+            self.assertEqual(0, self.run_main(github))
+            self.assertEqual([], github.statuses)
 
     def test_read_failures_replace_the_status_with_an_error(self):
-        for name, event, fail in (
-            ("pull_request_target", None, r"GET pulls/5$"),
-            ("pull_request_target", None, r"GET pulls\?"),
-            ("pull_request_target", None, r"GET pulls/5/reviews"),
-            ("workflow_run", self.review_event(), r"GET pulls\?"),
-            ("workflow_run", self.review_event(), r"GET pulls/5/reviews"),
-        ):
-            with self.subTest(event=name, fail=fail):
+        for fail in (r"GET pulls\?", r"GET pulls/5/reviews"):
+            with self.subTest(fail=fail):
                 github = FakeGitHub([pull()], {5: [review("APPROVED")]}, fail=[fail])
-                self.assertEqual(1, self.run_main(github, name, event))
+                self.assertEqual(1, self.run_main(github))
                 self.assertEqual([(HEAD, "error")], self.states(github))
 
     def test_a_failure_on_a_later_review_page_does_not_approve(self):
@@ -233,28 +226,34 @@ class WorkflowTest(unittest.TestCase):
         return (ROOT / path).read_text(encoding="utf-8")
 
     def test_this_repository_uses_its_own_callers(self):
-        for name in ("owner-approval.yml", "owner-approval-review.yml"):
+        for name in ("owner-approval.yml", "owner-approval-signal.yml"):
             with self.subTest(name=name):
                 self.assertEqual(self.read(f"callers/{name}"), self.read(f".github/workflows/{name}"))
 
     def test_no_job_shares_the_status_context(self):
         # A skipped job reports success under its own name and would satisfy the required check.
-        for path in ("callers/owner-approval.yml", "callers/owner-approval-review.yml",
+        for path in ("callers/owner-approval.yml", "callers/owner-approval-signal.yml",
                      ".github/workflows/owner-approval-status.yml"):
             names = re.findall(r"^    name: *(.+)$", self.read(path), re.MULTILINE)
             with self.subTest(path=path):
                 self.assertTrue(names)
                 self.assertNotIn(owner_approval.CONTEXT, names)
 
-    def test_the_review_workflow_is_the_one_the_gate_listens_to(self):
-        name = re.search(r"^name: (.+)$", self.read("callers/owner-approval-review.yml"), re.MULTILINE)[1]
+    def test_the_signal_workflow_is_the_one_the_gate_listens_to(self):
+        name = re.search(r"^name: (.+)$", self.read("callers/owner-approval-signal.yml"), re.MULTILINE)[1]
         self.assertIn(f"workflows: [{name}]", self.read("callers/owner-approval.yml"))
 
-    def test_the_review_workflow_has_no_permissions(self):
-        self.assertRegex(self.read("callers/owner-approval-review.yml"), r"(?m)^permissions: \{\}$")
+    def test_workflows_from_the_pull_request_side_have_no_permissions(self):
+        signal = self.read("callers/owner-approval-signal.yml")
+        self.assertRegex(signal, r"(?m)^permissions: \{\}$")
+        self.assertEqual(1, signal.count("permissions:"))
+
+    def test_the_status_is_only_written_from_the_default_branch(self):
+        events = re.search(r"(?ms)^on:\n(.*?)^\S", self.read("callers/owner-approval.yml"))[1]
+        self.assertEqual(["workflow_run"], re.findall(r"^  (\w+):", events, re.MULTILINE))
 
     def test_scripts_do_not_interpolate_expressions(self):
-        for path in ("callers/owner-approval-review.yml", ".github/workflows/owner-approval-status.yml"):
+        for path in ("callers/owner-approval-signal.yml", ".github/workflows/owner-approval-status.yml"):
             for command in re.findall(r"^ *(?:- )?run: (.+)$", self.read(path), re.MULTILINE):
                 self.assertNotIn("${{", command)
                 self.assertNotIn("|", command)
