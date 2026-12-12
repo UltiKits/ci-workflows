@@ -264,13 +264,15 @@ def callers(api, repositories, templates):
 
 
 def target_branches(repo):
-    return [repo["default_branch"], *CONFIG.get(repo["name"], {}).get("extra_branches", [])]
+    default = repo["default_branch"]
+    configured = CONFIG.get(repo["name"], {}).get("protected_branches", [])
+    return [default, *(branch for branch in configured if branch != default)]
 
 
 def required_checks(repo, evaluate=False):
     settings = CONFIG.get(repo["name"], {})
     conditions = {"ref_name": {"exclude": [], "include": [
-        "~DEFAULT_BRANCH", *(f"refs/heads/{branch}" for branch in settings.get("extra_branches", [])),
+        "~DEFAULT_BRANCH", *(f"refs/heads/{branch}" for branch in settings.get("protected_branches", [])),
     ]}}
     methods = [method for method, setting in (("merge", "allow_merge_commit"),
                ("squash", "allow_squash_merge"), ("rebase", "allow_rebase_merge")) if repo[setting]]

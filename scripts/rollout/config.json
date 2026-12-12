@@ -5,8 +5,11 @@
   "UltiTools-Reborn": {
     "checks": ["🧪 Test & Coverage", "Release tooling regression suites"]
   },
+  "ultitools-maven-plugin": {
+    "checks": ["build"]
+  },
   "UltiTools-Dev-Doc": {
-    "extra_branches": ["alpha"],
+    "protected_branches": ["alpha", "master"],
     "checks": [
       "Site builds with dead-link checking",
       "Bilingual page tree and sidebar coverage",

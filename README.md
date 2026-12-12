@@ -124,47 +124,116 @@ maintainers must reject any PR that changes that caller, even if the check is
 green. An organization-level workflows ruleset requires a paid GitHub plan and
 is outside this rollout.
 
-### Organization rollout
+---
+
+## Owner Approval Check
+
+The required context **`Owner approval`** lets a normal merge go through when the
+owner (`wisdommen`) stands behind the change. It is a commit status, so the
+latest result replaces the previous one.
+
+| Pull request | Status |
+|---|---|
+| Opened by the owner | `success` |
+| The owner's latest review approves the current head | `success` |
+| No review, changes requested, approval dismissed, or approval of an older commit | `pending` |
+| GitHub API could not be read | `error`; rerun the failed `Owner approval` run |
+
+Comment-only reviews do not change the result. Accounts are compared by numeric
+ID, not by login. Anyone with write access can merge once every required check
+passes.
+
+Copy both callers to `.github/workflows/`:
+
+- [`callers/owner-approval-signal.yml`](callers/owner-approval-signal.yml) runs
+  on `pull_request` and `pull_request_review` with **no permissions**. It only
+  signals that something changed. It must exist on every protected branch.
+- [`callers/owner-approval.yml`](callers/owner-approval.yml) runs on
+  `workflow_run`, which always uses the default branch. It calls
+  `owner-approval-status.yml`, the only job with `statuses: write`.
+
+The status job never checks out or runs pull request code. It takes only the
+head commit from the triggering run, then reads pull requests, authors, and
+reviews from the API. `pull_request_target` is not used: GitHub
+[blocks it by default](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
+in public repositories, and this design needs no exception to that policy.
+
+Keep every job name different from `Owner approval`. GitHub reports a skipped
+job as successful under its own name, which would satisfy the required check.
+
+### When the status is missing
+
+Pull requests opened before the callers were merged have no status and stay
+blocked. Submit a review (a comment is enough for the owner's own pull request),
+push a commit, or close and reopen the pull request. GitHub does not run
+`pull_request` workflows while a pull request has merge conflicts, so do the
+same if a conflict disappears without a new push.
+
+### Known limitations
+
+- Someone with write access can add or change a workflow that reports the same
+  context. Maintainers must reject any PR that does. Preventing it requires a
+  dedicated GitHub App or an organization-level workflows ruleset.
+- A commit status belongs to a commit, not a pull request. If several open pull
+  requests share a head commit, all of them must qualify. For a few seconds
+  after another pull request is opened from an approved commit, the earlier
+  result still applies.
+- Runs for fork pull requests remain subject to the repository's Actions
+  approval policy. The status stays missing until the run is approved.
+
+---
+
+## Organization Rollout
 
 Use Python 3.10+ and an authenticated `gh` CLI. Every command defaults to a
-read-only dry run; place `--apply` **before** the command to make changes.
+read-only dry run; place `--apply` **before** the command to make changes. Add
+`--repo NAME` (repeatable, also before the command) to work on selected
+repositories instead of the whole inventory.
 
 ```sh
 python3 scripts/rollout/rollout.py callers
 python3 scripts/rollout/rollout.py backup ./ruleset-backup
 python3 scripts/rollout/rollout.py rulesets
+python3 scripts/rollout/rollout.py remove-merge-restriction
 ```
 
-1. After the shared workflow and organization default PR template are merged,
-   apply `callers` to open caller PRs. It creates or reuses tracking issues and
-   does not merge any PRs. Dev-Doc gets separate PRs to `master` and `alpha`.
-   The dry run lists local PR templates that the caller PRs will remove so
-   the organization default takes effect. The organization template and the
-   aligned Reborn and Dev-Doc templates are preserved.
+1. After the shared workflows and organization default PR template are merged,
+   apply `callers` to open caller PRs. Each PR adds or updates only the files
+   that differ from [`callers/`](callers/). The command creates or reuses
+   tracking issues and does not merge any PRs. Dev-Doc gets separate PRs to
+   `master` and `alpha`. The dry run lists local PR templates that the caller
+   PRs will remove so the organization default takes effect. The organization
+   template and the aligned Reborn and Dev-Doc templates are preserved.
    The token must be able to write workflow files, issues, and PRs. `UltiCore`
    is excluded because issues are disabled; the expected inventory is 38
-   repositories, 29 of them public. `ci-workflows` stays in the inventory for
-   rulesets and backups but is skipped by `callers`: its reusable workflow
-   occupies the caller path.
+   repositories, 29 of them public. `callers` skips `ci-workflows`, which keeps
+   its own copies of the owner approval callers: its reusable PR spec workflow
+   occupies that caller's path.
 2. With repository admin access, apply `backup` to export existing rulesets
    and classic branch protection to a new backup directory. Keep the backup
    before applying any rulesets. `--apply backup` writes only local JSON.
-3. On caller repositories, merge the caller onto every protected branch
-   **before** applying `rulesets`. The preflight requires issues to be enabled
-   and, on caller repositories, a successful `PR spec / Validate` job on a PR
-   targeting the default branch (such as the caller PR itself). GitHub must
-   associate the run with the PR. `ci-workflows` retains its merge restriction
-   and branch protections without requiring `PR spec / Validate`.
+3. Merge the callers onto every protected branch **before** applying
+   `rulesets`. The preflight requires issues to be enabled, all callers to
+   match on every protected branch, a successful `PR spec / Validate` job on a
+   PR targeting the default branch, and an `Owner approval` status written by
+   GitHub Actions on such a PR. Merging the caller PR itself produces that
+   status. If any selected repository fails the preflight, nothing changes.
+   `ci-workflows` does not require `PR spec / Validate`.
    `rulesets --evaluate` requests evaluation instead of enforcement and stops
    if GitHub rejects it; it does not fall back to a different mode.
+4. Apply `remove-merge-restriction` to delete the `Merge restriction` ruleset
+   that earlier versions created. It limited updates to one account, so GitHub
+   showed every PR as blocked. The command refuses to delete anything unless
+   the active `Required checks` ruleset already matches, including
+   `Owner approval`, and the old ruleset contains only the rule this rollout
+   created.
 
-Only public repositories receive rulesets. The separate merge-restriction
-ruleset allows `wisdommen` to bypass updates through a PR, not a direct push.
-The required-checks ruleset has no bypass actors. Extra contexts are listed in
-[`scripts/rollout/config.json`](scripts/rollout/config.json). Existing rulesets
-and classic branch protection are not removed. Runs with matching named
-rulesets or caller PRs do not recreate them; if an apply is interrupted,
-inspect the reported operations before rerunning.
+Only public repositories receive rulesets. The required-checks ruleset has no
+bypass actors. Extra contexts are listed in
+[`scripts/rollout/config.json`](scripts/rollout/config.json). Other rulesets
+and classic branch protection are not removed. Runs with matching rulesets or
+caller PRs do not recreate them; if an apply is interrupted, inspect the
+reported operations before rerunning.
 
 ---
 

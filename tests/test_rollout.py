@@ -84,8 +84,6 @@ class RolloutTest(unittest.TestCase):
         repo = repository("UltiTools-Dev-Doc", default_branch="master")
         checks = rollout.required_checks(repo, evaluate=True)
         self.assertEqual("evaluate", checks["enforcement"])
-        self.assertEqual(["~DEFAULT_BRANCH", "refs/heads/alpha"],
-                         checks["conditions"]["ref_name"]["include"])
         self.assertEqual([], checks["bypass_actors"])
         rules = {rule["type"]: rule.get("parameters") for rule in checks["rules"]}
         self.assertEqual({"deletion", "non_fast_forward", "pull_request", "required_status_checks"},
@@ -184,6 +182,14 @@ class RolloutTest(unittest.TestCase):
         plan = output.getvalue()
         self.assertIn("on chore/shared-pr-checks, and open a PR to master", plan)
         self.assertIn("on chore/shared-pr-checks-alpha, and open a PR to alpha", plan)
+
+    def test_dev_doc_protects_both_branches_whichever_is_the_default(self):
+        for default, other in (("alpha", "master"), ("master", "alpha")):
+            with self.subTest(default=default):
+                repo = repository("UltiTools-Dev-Doc", default_branch=default)
+                self.assertEqual([default, other], rollout.target_branches(repo))
+                include = rollout.required_checks(repo)["conditions"]["ref_name"]["include"]
+                self.assertEqual({"~DEFAULT_BRANCH", "refs/heads/alpha", "refs/heads/master"}, set(include))
 
     def test_callers_plan_lists_only_the_missing_files(self):
         output = StringIO()
