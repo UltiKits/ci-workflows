@@ -10,7 +10,7 @@ jobs:
       needs-nms: false
       working-directory: selftest-fixture
   pr-spec-tests:
-    name: PR spec and rollout unit tests
+    name: Shared check and rollout unit tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
