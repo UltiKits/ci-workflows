@@ -1,0 +1,24 @@
+name: Owner approval (reusable)
+on:
+  workflow_call:
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  publish:
+    name: Publish status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Runs with a write token: check out this repository only, never the pull request.
+      - name: Check out the reusable workflow source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: UltiKits/ci-workflows
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Evaluate the approval and publish the status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/owner_approval.py

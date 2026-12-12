@@ -1,0 +1,13 @@
+# Only signals that a review changed. "Owner approval" then runs from the default branch.
+name: Owner approval review
+on:
+  pull_request_review:
+    types: [submitted, dismissed]
+permissions: {}
+jobs:
+  signal:
+    name: Review changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Owner approval will be recalculated."
