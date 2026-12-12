@@ -1,3 +1,4 @@
+import http.client
 import json
 import re
 import tempfile
@@ -29,9 +30,13 @@ def review(state, commit=HEAD, user=OWNER, at=1, **overrides):
             "submitted_at": f"2026-12-12T00:00:{at:02}Z", **overrides}
 
 
+def event(name, at):
+    return {"event": name, "created_at": f"2026-12-12T00:00:{at:02}Z"}
+
+
 class DecideTest(unittest.TestCase):
-    def state(self, *reviews, user=OTHER):
-        return decide(pull(user=user), list(reviews))[0]
+    def state(self, *reviews, user=OTHER, events=()):
+        return decide(pull(user=user), list(reviews), list(events))[0]
 
     def test_owner_pull_request_needs_no_review(self):
         self.assertEqual("success", self.state(user=OWNER))
@@ -52,10 +57,25 @@ class DecideTest(unittest.TestCase):
 
     def test_pending_names_the_approver_and_the_commit(self):
         for reviews in ([], [review("APPROVED", commit=OLD)]):
-            state, description = decide(pull(), reviews)
+            state, description = decide(pull(), reviews, [])
             self.assertEqual("pending", state)
+            self.assertIn("#5", description)
             self.assertIn("wisdommen", description)
             self.assertIn(HEAD[:7], description)
+
+    def test_an_approval_does_not_survive_a_force_push_or_a_new_base(self):
+        # GitHub can move an old review to the new head after a force push, so commit_id alone is no proof.
+        for name in ("head_ref_force_pushed", "base_ref_changed", "automatic_base_change_succeeded"):
+            for at, expected in ((1, "success"), (2, "pending"), (3, "pending")):
+                with self.subTest(event=name, at=at):
+                    self.assertEqual(expected, self.state(review("APPROVED", at=2), events=[event(name, at)]))
+            self.assertEqual("success", self.state(
+                review("APPROVED", at=1), review("APPROVED", at=3), events=[event(name, 2)]))
+            self.assertEqual("success", self.state(user=OWNER, events=[event(name, 2)]))
+
+    def test_unrelated_events_keep_the_approval(self):
+        events = [event("labeled", 2), {"event": "committed"}, {"event": "reviewed"}]
+        self.assertEqual("success", self.state(review("APPROVED", at=1), events=events))
 
     def test_reviews_that_do_not_approve_the_current_head(self):
         for reviews in (
@@ -87,10 +107,12 @@ class DecideTest(unittest.TestCase):
 class FakeGitHub:
     """Serves the REST paths the script may use and records the statuses it writes."""
 
-    def __init__(self, pulls=(), reviews=None, fail=(), associated=None):
+    def __init__(self, pulls=(), reviews=None, fail=(), associated=None, events=None, outages=()):
         self.pulls = list(pulls)
         self.associated = self.pulls if associated is None else associated
         self.reviews = reviews or {}
+        self.events = events or {}
+        self.outages = list(outages)
         self.fail = fail
         self.statuses = []
 
@@ -99,6 +121,8 @@ class FakeGitHub:
         for pattern in self.fail:
             if re.search(pattern, f"{request.get_method()} {path}"):
                 raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, None)
+        if self.outages:
+            raise self.outages.pop(0)
         if request.get_method() == "POST":
             self.statuses.append((path.removeprefix("statuses/"), json.loads(request.data)))
             return StringIO("{}")
@@ -106,6 +130,8 @@ class FakeGitHub:
         window = slice((page - 1) * 100, page * 100)
         if match := re.match(r"pulls/(\d+)/reviews\?", path):
             entries = self.reviews.get(int(match[1]), [])
+        elif match := re.match(r"issues/(\d+)/timeline\?", path):
+            entries = self.events.get(int(match[1]), [])
         elif path.startswith("pulls?state=open&"):
             entries = [entry for entry in self.pulls if entry["state"] == "open"]
         elif path.startswith(f"commits/{HEAD}/pulls?"):
@@ -125,6 +151,7 @@ class MainTest(unittest.TestCase):
                            "GITHUB_REPOSITORY": "UltiKits/Example", "GITHUB_RUN_ID": "99",
                            "GITHUB_SERVER_URL": "https://github.com"}
             with patch.dict("os.environ", environment), redirect_stdout(StringIO()), \
+                    patch.object(owner_approval.time, "sleep"), \
                     patch.object(owner_approval.urllib.request, "urlopen", github):
                 return main()
 
@@ -176,6 +203,27 @@ class MainTest(unittest.TestCase):
                 github = FakeGitHub(pulls, reviews)
                 self.run_main(github)
                 self.assertEqual([(HEAD, expected)], self.states(github))
+                if expected == "pending":
+                    self.assertIn("#6", github.statuses[0][1]["description"])
+
+    def test_a_base_change_on_a_later_timeline_page_is_found(self):
+        events = [event("labeled", 1)] * 100 + [event("base_ref_changed", 2)]
+        github = FakeGitHub([pull()], {5: [review("APPROVED", at=1)]}, events={5: events})
+        self.run_main(github)
+        self.assertEqual([(HEAD, "pending")], self.states(github))
+
+    def test_short_outages_are_retried(self):
+        for outage in (http.client.IncompleteRead(b""), TimeoutError(),
+                       urllib.error.HTTPError("", 502, "Bad Gateway", {}, None)):
+            with self.subTest(outage=outage):
+                github = FakeGitHub([pull(user=OWNER)], outages=[outage, outage])
+                self.assertEqual(0, self.run_main(github))
+                self.assertEqual([(HEAD, "success")], self.states(github))
+
+    def test_a_response_that_keeps_breaking_off_replaces_the_status_with_an_error(self):
+        github = FakeGitHub([pull(user=OWNER)], outages=[http.client.IncompleteRead(b"")] * 3)
+        self.assertEqual(1, self.run_main(github))
+        self.assertEqual([(HEAD, "error")], self.states(github))
 
     def test_a_closed_pull_request_no_longer_holds_back_its_siblings(self):
         github = FakeGitHub([pull(5, state="closed"), pull(6, user=OWNER)])
@@ -198,7 +246,7 @@ class MainTest(unittest.TestCase):
             self.assertEqual([], github.statuses)
 
     def test_read_failures_replace_the_status_with_an_error(self):
-        for fail in (r"GET pulls\?", r"GET pulls/5/reviews"):
+        for fail in (r"GET pulls\?", r"GET pulls/5/reviews", r"GET issues/5/timeline"):
             with self.subTest(fail=fail):
                 github = FakeGitHub([pull()], {5: [review("APPROVED")]}, fail=[fail])
                 self.assertEqual(1, self.run_main(github))
@@ -251,6 +299,19 @@ class WorkflowTest(unittest.TestCase):
     def test_the_status_is_only_written_from_the_default_branch(self):
         events = re.search(r"(?ms)^on:\n(.*?)^\S", self.read("callers/owner-approval.yml"))[1]
         self.assertEqual(["workflow_run"], re.findall(r"^  (\w+):", events, re.MULTILINE))
+
+    def test_every_change_that_can_affect_the_result_sends_a_signal(self):
+        signal = self.read("callers/owner-approval-signal.yml")
+        events = {name: set(types.split(", ")) for name, types in
+                  re.findall(r"^  (\w+):\n    types: \[(.+)\]$", signal, re.MULTILINE)}
+        self.assertEqual({
+            "pull_request": {"opened", "edited", "synchronize", "reopened", "ready_for_review", "closed"},
+            "pull_request_review": {"submitted", "dismissed"},
+        }, events)
+
+    def test_runs_for_one_commit_are_serialized_and_never_cancelled(self):
+        self.assertIn("concurrency:\n  group: owner-approval-${{ github.event.workflow_run.head_sha }}\n"
+                      "  cancel-in-progress: false\n", self.read("callers/owner-approval.yml"))
 
     def test_scripts_do_not_interpolate_expressions(self):
         for path in ("callers/owner-approval-signal.yml", ".github/workflows/owner-approval-status.yml"):

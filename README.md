@@ -137,9 +137,13 @@ latest result replaces the previous one.
 | Opened by the owner | `success` |
 | The owner's latest review approves the current head | `success` |
 | No review, changes requested, approval dismissed, or approval of an older commit | `pending` |
+| The head was force-pushed or the base branch changed after the approval | `pending` |
 | GitHub API could not be read | `error`; rerun the failed `Owner approval` run |
 
-Comment-only reviews do not change the result. Accounts are compared by numeric
+Comment-only reviews do not change the result. A rebase needs a new approval even if
+the diff stays the same, because GitHub may move an existing review to the
+rebased commit. Only the author matters for the owner's own pull requests:
+commits that others push to their branches pass as well. Accounts are compared by numeric
 ID, not by login. Anyone with write access can merge once every required check
 passes.
 
@@ -153,8 +157,8 @@ Copy both callers to `.github/workflows/`:
   `owner-approval-status.yml`, the only job with `statuses: write`.
 
 The status job never checks out or runs pull request code. It takes only the
-head commit from the triggering run, then reads pull requests, authors, and
-reviews from the API. `pull_request_target` is not used: GitHub
+head commit from the triggering run, then reads pull requests, authors, reviews,
+and later changes from the API. `pull_request_target` is not used: GitHub
 [blocks it by default](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target)
 in public repositories, and this design needs no exception to that policy.
 
@@ -175,9 +179,15 @@ same if a conflict disappears without a new push.
   context. Maintainers must reject any PR that does. Preventing it requires a
   dedicated GitHub App or an organization-level workflows ruleset.
 - A commit status belongs to a commit, not a pull request. If several open pull
-  requests share a head commit, all of them must qualify. For a few seconds
-  after another pull request is opened from an approved commit, the earlier
-  result still applies.
+  requests share a head commit, all of them must qualify. The description names
+  the one that is waiting; approve or close it to release the others.
+- The status follows a change by several seconds. Until then the earlier result
+  applies, for example after a new base branch, a dismissed approval, or a force
+  push back to a commit that was approved before.
+- **To withdraw an approval reliably, close the pull request.** Review events use
+  the pull request's own copy of the signal workflow, so a pull request that
+  removes `dismissed` from it keeps its `success` after a dismissal. Reject pull
+  requests that change either caller.
 - Runs for fork pull requests remain subject to the repository's Actions
   approval policy. The status stays missing until the run is approved.
 
@@ -201,7 +211,8 @@ python3 scripts/rollout/rollout.py remove-merge-restriction
    apply `callers` to open caller PRs. Each PR adds or updates only the files
    that differ from [`callers/`](callers/). The command creates or reuses
    tracking issues and does not merge any PRs. Dev-Doc gets separate PRs to
-   `master` and `alpha`. The dry run lists local PR templates that the caller
+   `master` and `alpha`. Private repositories get only the PR spec caller,
+   because they cannot require `Owner approval`. The dry run lists local PR templates that the caller
    PRs will remove so the organization default takes effect. The organization
    template and the aligned Reborn and Dev-Doc templates are preserved.
    The token must be able to write workflow files, issues, and PRs. `UltiCore`

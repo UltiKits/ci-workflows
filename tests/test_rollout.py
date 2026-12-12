@@ -155,8 +155,22 @@ class RolloutTest(unittest.TestCase):
                              [call.kwargs["payload"]["name"] for call in api.request.call_args_list])
 
     def test_rollout_pr_body_passes_checker(self):
-        result = check(rollout.caller_pr_body(42), "maintainer", lambda number: {"state": "open"})
-        self.assertEqual([], result.errors)
+        for paths in (TEMPLATES, [PR_SPEC]):
+            body = rollout.caller_pr_body(42, paths)
+            result = check(body, "maintainer", lambda number: {"state": "open"})
+            self.assertEqual([], result.errors)
+            self.assertEqual(GATE in paths, "Owner approval" in body)
+
+    def test_private_repositories_only_get_the_pr_spec_caller(self):
+        private, api = repository("Private", visibility="private"), Mock(apply=True)
+        with patch.object(rollout, "contents", return_value=(None, None)), \
+                patch.object(rollout, "apply_caller") as apply_caller, redirect_stdout(StringIO()):
+            rollout.callers(api, [private], TEMPLATES)
+        apply_caller.assert_called_once_with(api, private, {PR_SPEC: b"spec"}, "main", False)
+
+    def test_the_maven_plugin_keeps_its_build_check(self):
+        rule = rollout.required_checks(repository("ultitools-maven-plugin"))["rules"][-1]
+        self.assertIn({"context": "build", "integration_id": 15368}, rule["parameters"]["required_status_checks"])
 
     def test_callers_plan_includes_alpha_and_deletes_only_incompatible_templates(self):
         repos = [repository("UltiChat"), repository("UltiTools-Reborn"),

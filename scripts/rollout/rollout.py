@@ -67,6 +67,12 @@ def caller_templates():
     return {path: (ROOT / "callers" / Path(path).name).read_bytes() for path in CALLERS}
 
 
+def caller_paths(repo):
+    """Owner approval goes only where rulesets can require it. The PR spec host keeps its path for itself."""
+    paths = CALLERS if repo["visibility"] == "public" else (CALLER,)
+    return [path for path in paths if not (path == CALLER and is_workflow_host(repo))]
+
+
 def select(repositories, names):
     if not names:
         return repositories
@@ -115,22 +121,27 @@ def inventory(api):
     return included
 
 
-def caller_pr_body(issue, remove_template=False):
+def caller_pr_body(issue, paths, remove_template=False):
+    approval = any(path != CALLER for path in paths)
+    purpose = (f" `{OWNER_CHECK}` passes for pull requests opened by the owner and for pull requests whose current "
+               "head the owner approved." if approval else "")
+    threat = (" The workflow that runs from a pull request to signal a change has no permissions. The approval status "
+              "is written from the default branch, which never checks out or runs pull request code." if approval else "")
     cleanup = (f" Remove `{LOCAL_TEMPLATE}` so GitHub uses the organization default PR template."
                if remove_template else "")
     return f"""Closes #{issue}
 
 ## What and why
-Run the shared pull request checks. `{CHECK}` shows contributors which PR details are missing. `{OWNER_CHECK}` passes for pull requests opened by the owner and for pull requests whose current head the owner approved.{cleanup}
+Run the shared pull request checks. `{CHECK}` shows contributors which PR details are missing.{purpose}{cleanup}
 
 ## Threat model
-Pull request text is untrusted data, and the validator reads it with a read-only token. The workflow that runs from a pull request to signal a change has no permissions. The approval status is written from the default branch, which never checks out or runs pull request code.
+Pull request text is untrusted data, and the validator reads it with a read-only token.{threat}
 
 ### Known limitation
-Someone with write access can add or change a workflow that reports either check. Maintainers must reject any PR that does. Enforcing the workflows with an organization-level workflows ruleset requires a paid GitHub plan and is outside this rollout.
+Someone with write access can add or change a workflow that reports a required check. Maintainers must reject any PR that does. Enforcing the workflows with an organization-level workflows ruleset requires a paid GitHub plan and is outside this rollout.
 
 ## Tests
-The unit tests of the shared workflows exercise the validator, the approval decision, and the generated PR body.
+The unit tests of the shared workflows exercise the shared checks and the generated PR body.
 
 UAT: not required — CI/repository metadata only; proved by the shared workflows' unit tests.
 Breaking: none
@@ -156,11 +167,10 @@ def caller_issue_title(repo, target):
     return TITLE if target == repo["default_branch"] else f"{TITLE} on {target}"
 
 
-def open_issue(api, repo, target):
+def open_issue(api, repo, target, paths):
     title = caller_issue_title(repo, target)
-    payload = {"title": title, "body": f"Add the shared pull request workflows to `{target}`: `{CHECK}` validates "
-                                       f"PR bodies, and `{OWNER_CHECK}` reports whether the owner opened the PR "
-                                       "or approved its current head."}
+    payload = {"title": title, "body": f"Add the shared pull request workflows to `{target}`: "
+                                       + ", ".join(f"`{path}`" for path in paths) + "."}
     issues = api.request(endpoint(repo, "issues?state=open&per_page=100"), pages=True)
     matches = [issue for issue in issues if issue["title"] == title and "pull_request" not in issue]
     if len(matches) > 1:
@@ -208,7 +218,7 @@ def apply_caller(api, repo, templates, target, remove_template=False):
             return
         raise RolloutError(f"{repo['full_name']}: an open PR already uses {branch} with different content or metadata")
 
-    issue = open_issue(api, repo, target)
+    issue = open_issue(api, repo, target, templates)
     if not existing:
         api.request(endpoint(repo, "git/refs"), method="POST", payload={"ref": f"refs/heads/{branch}", "sha": base_sha})
     for path in outdated:
@@ -222,7 +232,7 @@ def apply_caller(api, repo, templates, target, remove_template=False):
             "message": "ci: use the organization PR template", "branch": branch, "sha": template_sha,
         })
     pr = api.request(endpoint(repo, "pulls"), method="POST", payload={
-        "title": TITLE, "body": caller_pr_body(issue, remove_template), "head": branch, "base": target,
+        "title": TITLE, "body": caller_pr_body(issue, templates, remove_template), "head": branch, "base": target,
     })
     print(f"  Opened {pr['html_url']}")
 
@@ -242,8 +252,9 @@ def callers(api, repositories, templates):
         raise RolloutError(f"Issue creation is disabled for {', '.join(disabled)}; confirm the rollout scope.")
     removals = 0
     for repo in targets:
+        wanted = {path: templates[path] for path in caller_paths(repo)}
         for target in target_branches(repo):
-            outdated = [path for path, template in templates.items()
+            outdated = [path for path, template in wanted.items()
                         if contents(api, repo, target, path)[0] != template]
             remove_template = (repo["name"] not in KEEP_TEMPLATE
                                and contents(api, repo, target, LOCAL_TEMPLATE)[1] is not None)
@@ -258,7 +269,7 @@ def callers(api, repositories, templates):
                       f"{' and '.join(changes)} on {caller_branch(repo, target)}, and open a PR to {target}")
             else:
                 print(f"{repo['full_name']}:{target}: adopting callers")
-                apply_caller(api, repo, templates, target, remove_template)
+                apply_caller(api, repo, wanted, target, remove_template)
     if not api.apply:
         print(f"Local PR templates to remove: {removals}")
 
@@ -406,8 +417,7 @@ def rulesets(api, repositories, templates, evaluate):
             raise RolloutError(f"{repo['full_name']}: issues disabled; no rulesets were changed.")
         branches = target_branches(details)
         host = is_workflow_host(details)
-        # The reusable PR spec workflow occupies that caller's path in the host repository.
-        paths = [path for path in templates if not (host and path == CALLER)]
+        paths = caller_paths(details)
         for branch in branches:
             problems.extend(f"{repo['full_name']}:{branch}: {path} not merged" for path in paths
                             if contents(api, details, branch, path)[0] != templates[path])

@@ -3,7 +3,7 @@
 name: Owner approval signal
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, closed]
+    types: [opened, edited, synchronize, reopened, ready_for_review, closed]
   pull_request_review:
     types: [submitted, dismissed]
 permissions: {}
