@@ -10,16 +10,19 @@ from urllib.parse import quote, urlencode
 
 ORGANIZATION = "UltiKits"
 WORKFLOW_HOST = f"{ORGANIZATION}/ci-workflows"
-MAINTAINER = "wisdommen"
 EXCLUDED = {"ultitools-kotlin": "excluded by rollout scope", "UltiCore": "issues disabled"}
 EXPECTED = (38, 29)
 CHECK = "PR spec / Validate"
+OWNER_CHECK = "Owner approval"
 GITHUB_ACTIONS_APP = 15368
+GITHUB_ACTIONS_BOT = 41898282
 CALLER = ".github/workflows/pr-spec.yml"
+CALLERS = (CALLER, ".github/workflows/owner-approval.yml", ".github/workflows/owner-approval-signal.yml")
+OLD_RULESET = "Merge restriction"
 LOCAL_TEMPLATE = ".github/pull_request_template.md"
 KEEP_TEMPLATE = {".github", "UltiTools-Reborn", "UltiTools-Dev-Doc"}
-BRANCH = "chore/pr-spec-check"
-TITLE = "Adopt the PR spec check"
+BRANCH = "chore/shared-pr-checks"
+TITLE = "Adopt the shared PR checks"
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
 
@@ -58,6 +61,22 @@ def endpoint(repo, suffix):
 
 def is_workflow_host(repo):
     return repo["full_name"].casefold() == WORKFLOW_HOST.casefold()
+
+
+def caller_templates():
+    return {path: (ROOT / "callers" / Path(path).name).read_bytes() for path in CALLERS}
+
+
+def select(repositories, names):
+    if not names:
+        return repositories
+    wanted = {name.casefold() for name in names}
+    selected = [repo for repo in repositories if repo["name"].casefold() in wanted]
+    unknown = wanted - {repo["name"].casefold() for repo in selected}
+    if unknown:
+        missing = ", ".join(name for name in names if name.casefold() in unknown)
+        raise RolloutError(f"Not in the rollout inventory for this command: {missing}")
+    return selected
 
 
 def filter_repositories(repositories, has_commit):
@@ -102,18 +121,18 @@ def caller_pr_body(issue, remove_template=False):
     return f"""Closes #{issue}
 
 ## What and why
-Run the shared PR spec check so contributors can see which PR details are missing.{cleanup}
+Run the shared pull request checks. `{CHECK}` shows contributors which PR details are missing. `{OWNER_CHECK}` passes for pull requests opened by the owner and for pull requests whose current head the owner approved.{cleanup}
 
 ## Threat model
-Pull request text is untrusted data. The shared validator uses read-only permissions and treats the body as data.
+Pull request text is untrusted data, and the validator reads it with a read-only token. The workflow that runs from a pull request to signal a change has no permissions. The approval status is written from the default branch, which never checks out or runs pull request code.
 
 ### Known limitation
-A PR can change `{CALLER}` and spoof the required check. Once the check is required, maintainers must reject any PR that changes this file. Enforcing the workflow with an organization-level workflows ruleset requires a paid GitHub plan and is outside this rollout.
+Someone with write access can add or change a workflow that reports either check. Maintainers must reject any PR that does. Enforcing the workflows with an organization-level workflows ruleset requires a paid GitHub plan and is outside this rollout.
 
 ## Tests
-The shared workflow's PR spec and rollout unit tests exercise the validator and the generated PR body.
+The unit tests of the shared workflows exercise the validator, the approval decision, and the generated PR body.
 
-UAT: not required — CI/repository metadata only; proved by PR spec and rollout unit tests.
+UAT: not required — CI/repository metadata only; proved by the shared workflows' unit tests.
 Breaking: none
 Docs: none
 """
@@ -139,8 +158,9 @@ def caller_issue_title(repo, target):
 
 def open_issue(api, repo, target):
     title = caller_issue_title(repo, target)
-    payload = {"title": title, "body": f"Add the shared PR spec workflow to `{target}` to validate PR bodies, "
-                                       "with diagnostics in GitHub Actions and a read-only token."}
+    payload = {"title": title, "body": f"Add the shared pull request workflows to `{target}`: `{CHECK}` validates "
+                                       f"PR bodies, and `{OWNER_CHECK}` reports whether the owner opened the PR "
+                                       "or approved its current head."}
     issues = api.request(endpoint(repo, "issues?state=open&per_page=100"), pages=True)
     matches = [issue for issue in issues if issue["title"] == title and "pull_request" not in issue]
     if len(matches) > 1:
@@ -157,9 +177,9 @@ def caller_branch(repo, target):
     return BRANCH if target == repo["default_branch"] else f"{BRANCH}-{target}"
 
 
-def apply_caller(api, repo, template, target, remove_template=False):
+def apply_caller(api, repo, templates, target, remove_template=False):
     if is_workflow_host(repo):
-        raise RolloutError(f"{repo['full_name']} hosts the reusable workflow; refusing to write a caller.")
+        raise RolloutError(f"{repo['full_name']} hosts the reusable workflows; refusing to write callers.")
     base = branch_ref(api, repo, target)
     if base is None:
         raise RolloutError(f"{repo['full_name']}:{target}: target branch was not found")
@@ -169,11 +189,12 @@ def apply_caller(api, repo, template, target, remove_template=False):
     query = urlencode({"state": "open", "head": f"{ORGANIZATION}:{branch}", "per_page": 100})
     pulls = api.request(endpoint(repo, f"pulls?{query}"), pages=True)
     ref = existing["object"]["sha"] if existing else base_sha
-    branch_content, blob_sha = contents(api, repo, ref)
+    current = {path: contents(api, repo, ref, path) for path in templates}
+    outdated = [path for path, template in templates.items() if current[path][0] != template]
     template_sha = contents(api, repo, ref, LOCAL_TEMPLATE)[1] if remove_template else None
     if existing and ref != base_sha:
         comparison = api.request(endpoint(repo, f"compare/{base_sha}...{ref}"))
-        allowed = {CALLER: {"added", "modified"} if branch_content == template else set()}
+        allowed = {path: {"added", "modified"} for path in templates if path not in outdated}
         if remove_template:
             allowed[LOCAL_TEMPLATE] = {"removed"}
         if (not 0 < comparison["ahead_by"] <= len(allowed) or not comparison["files"]
@@ -182,7 +203,7 @@ def apply_caller(api, repo, template, target, remove_template=False):
             raise RolloutError(f"{repo['full_name']}: existing branch {branch} contains unrelated changes")
     if pulls:
         if (len(pulls) == 1 and pulls[0]["title"] == TITLE
-                and pulls[0]["base"]["ref"] == target and branch_content == template and template_sha is None):
+                and pulls[0]["base"]["ref"] == target and not outdated and template_sha is None):
             print(f"  Reuse {pulls[0]['html_url']}")
             return
         raise RolloutError(f"{repo['full_name']}: an open PR already uses {branch} with different content or metadata")
@@ -190,12 +211,12 @@ def apply_caller(api, repo, template, target, remove_template=False):
     issue = open_issue(api, repo, target)
     if not existing:
         api.request(endpoint(repo, "git/refs"), method="POST", payload={"ref": f"refs/heads/{branch}", "sha": base_sha})
-    if branch_content != template:
-        payload = {"message": "ci: adopt the shared PR spec check", "branch": branch,
-                   "content": base64.b64encode(template).decode("ascii")}
-        if blob_sha:
-            payload["sha"] = blob_sha
-        api.request(endpoint(repo, f"contents/{CALLER}"), method="PUT", payload=payload)
+    for path in outdated:
+        payload = {"message": f"ci: adopt the shared {Path(path).name}", "branch": branch,
+                   "content": base64.b64encode(templates[path]).decode("ascii")}
+        if current[path][1]:
+            payload["sha"] = current[path][1]
+        api.request(endpoint(repo, f"contents/{path}"), method="PUT", payload=payload)
     if template_sha is not None:
         api.request(endpoint(repo, f"contents/{LOCAL_TEMPLATE}"), method="DELETE", payload={
             "message": "ci: use the organization PR template", "branch": branch, "sha": template_sha,
@@ -206,7 +227,7 @@ def apply_caller(api, repo, template, target, remove_template=False):
     print(f"  Opened {pr['html_url']}")
 
 
-def callers(api, repositories, template):
+def callers(api, repositories, templates):
     targets = []
     for repo in repositories:
         exclusion = CONFIG.get(repo["name"], {}).get("caller_exclusion")
@@ -222,21 +243,22 @@ def callers(api, repositories, template):
     removals = 0
     for repo in targets:
         for target in target_branches(repo):
-            current, _ = contents(api, repo, target)
+            outdated = [path for path, template in templates.items()
+                        if contents(api, repo, target, path)[0] != template]
             remove_template = (repo["name"] not in KEEP_TEMPLATE
                                and contents(api, repo, target, LOCAL_TEMPLATE)[1] is not None)
             removals += remove_template
-            if current == template and not remove_template:
-                print(f"{repo['full_name']}:{target}: caller already matches")
+            if not outdated and not remove_template:
+                print(f"{repo['full_name']}:{target}: callers already match")
             elif not api.apply:
-                changes = [f"commit {CALLER}"] if current != template else []
+                changes = [f"commit {path}" for path in outdated]
                 if remove_template:
                     changes.append(f"delete {LOCAL_TEMPLATE}")
                 print(f"{repo['full_name']}:{target}: would ensure issue {caller_issue_title(repo, target)!r}, "
                       f"{' and '.join(changes)} on {caller_branch(repo, target)}, and open a PR to {target}")
             else:
-                print(f"{repo['full_name']}:{target}: adopting caller")
-                apply_caller(api, repo, template, target, remove_template)
+                print(f"{repo['full_name']}:{target}: adopting callers")
+                apply_caller(api, repo, templates, target, remove_template)
     if not api.apply:
         print(f"Local PR templates to remove: {removals}")
 
@@ -245,20 +267,18 @@ def target_branches(repo):
     return [repo["default_branch"], *CONFIG.get(repo["name"], {}).get("extra_branches", [])]
 
 
-def ruleset_payloads(repo, user_id, evaluate=False):
+def required_checks(repo, evaluate=False):
     settings = CONFIG.get(repo["name"], {})
     conditions = {"ref_name": {"exclude": [], "include": [
         "~DEFAULT_BRANCH", *(f"refs/heads/{branch}" for branch in settings.get("extra_branches", [])),
     ]}}
-    common = {"target": "branch", "conditions": conditions, "enforcement": "evaluate" if evaluate else "active"}
     methods = [method for method, setting in (("merge", "allow_merge_commit"),
                ("squash", "allow_squash_merge"), ("rebase", "allow_rebase_merge")) if repo[setting]]
     if not methods:
         raise RolloutError(f"{repo['full_name']}: no merge methods enabled")
-    restriction = dict(common, name="Merge restriction", rules=[{"type": "update"}], bypass_actors=[{
-        "actor_type": "User", "actor_id": user_id, "bypass_mode": "pull_request",
-    }])
-    required = dict(common, name="Required checks", bypass_actors=[], rules=[
+    contexts = [*([] if is_workflow_host(repo) else [CHECK]), OWNER_CHECK, *settings.get("checks", [])]
+    return {"name": "Required checks", "target": "branch", "conditions": conditions,
+            "enforcement": "evaluate" if evaluate else "active", "bypass_actors": [], "rules": [
         {"type": "deletion"},
         {"type": "non_fast_forward"},
         {"type": "pull_request", "parameters": {
@@ -272,16 +292,13 @@ def ruleset_payloads(repo, user_id, evaluate=False):
             "required_review_thread_resolution": False,
             "required_reviewers": [],
         }},
-    ])
-    contexts = ([] if is_workflow_host(repo) else [CHECK]) + settings.get("checks", [])
-    if contexts:
-        required["rules"].append({"type": "required_status_checks", "parameters": {
+        {"type": "required_status_checks", "parameters": {
             "do_not_enforce_on_create": False,
             "strict_required_status_checks_policy": False,
             "required_status_checks": [{"context": context, "integration_id": GITHUB_ACTIONS_APP}
                                        for context in contexts],
-        }})
-    return restriction, required
+        }},
+    ]}
 
 
 def normalized(value):
@@ -360,20 +377,43 @@ def has_successful_check(api, repo):
     return False
 
 
-def rulesets(api, repositories, template, evaluate):
-    maintainer_id = api.request(f"users/{MAINTAINER}")["id"]
+def has_owner_status(api, repo):
+    """Find a status that the Owner approval workflow really wrote in this repository."""
+    query = urlencode({"state": "all", "base": repo["default_branch"], "sort": "updated",
+                       "direction": "desc", "per_page": 30})
+    for pull in api.request(endpoint(repo, f"pulls?{query}")):
+        statuses = api.request(endpoint(repo, f"commits/{pull['head']['sha']}/statuses?per_page=100"), pages=True)
+        if any(status["context"] == OWNER_CHECK and status["state"] in ("success", "pending")
+               and (status["creator"] or {}).get("id") == GITHUB_ACTIONS_BOT for status in statuses):
+            return True
+    return False
+
+
+def named_ruleset(api, repo, listed, name):
+    matches = [entry for entry in listed if entry["name"] == name]
+    if len(matches) > 1:
+        raise RolloutError(f"{repo['full_name']}: ambiguous ruleset name {name!r}")
+    return get_ruleset(api, repo, matches[0]["id"]) if matches else None
+
+
+def rulesets(api, repositories, templates, evaluate):
     actions, problems = [], []
     for repo in repositories:
         details = require_admin(api, repo)
         if not details["has_issues"]:
             raise RolloutError(f"{repo['full_name']}: issues disabled; no rulesets were changed.")
         branches = target_branches(details)
-        if not is_workflow_host(details):
-            missing_callers = [branch for branch in branches if contents(api, details, branch)[0] != template]
-            for branch in missing_callers:
-                problems.append(f"{repo['full_name']}:{branch}: matching caller not merged")
-            if details["default_branch"] in missing_callers or not has_successful_check(api, details):
-                problems.append(f"{repo['full_name']}:{details['default_branch']}: no verified successful {CHECK} run")
+        host = is_workflow_host(details)
+        # The reusable PR spec workflow occupies that caller's path in the host repository.
+        paths = [path for path in templates if not (host and path == CALLER)]
+        for branch in branches:
+            problems.extend(f"{repo['full_name']}:{branch}: {path} not merged" for path in paths
+                            if contents(api, details, branch, path)[0] != templates[path])
+        default = f"{repo['full_name']}:{details['default_branch']}"
+        if not host and not has_successful_check(api, details):
+            problems.append(f"{default}: no verified successful {CHECK} run")
+        if not has_owner_status(api, details):
+            problems.append(f"{default}: no verified {OWNER_CHECK} status")
         listed = ruleset_list(api, repo, parents=False)
         if repo["name"] == "UltiTools-Reborn" and any(item["id"] == 1272375 for item in listed):
             print(f"{repo['full_name']}: leave Main (1272375) in place; overlaps branch and required checks")
@@ -381,21 +421,17 @@ def rulesets(api, repositories, template, evaluate):
             for branch in branches:
                 if protection(api, repo, branch) is not None:
                     print(f"{repo['full_name']}:{branch}: leave classic protection in place")
-        for desired in ruleset_payloads(details, maintainer_id, evaluate=evaluate):
-            matches = [entry for entry in listed if entry["name"] == desired["name"]]
-            if len(matches) > 1:
-                raise RolloutError(f"{repo['full_name']}: ambiguous ruleset name {desired['name']!r}")
-            existing = matches[0] if matches else None
-            if existing and same_ruleset(get_ruleset(api, repo, existing["id"]), desired):
-                print(f"{repo['full_name']}: {desired['name']} already matches")
-                continue
-            action = "update" if existing else "create"
-            print(f"{repo['full_name']}: {'would ' if not api.apply else 'will '}{action} "
-                  f"{desired['name']} ({desired['enforcement']})")
-            if not api.apply:
-                print(f"  {json.dumps(desired, ensure_ascii=False)}")
-            suffix = f"rulesets/{existing['id']}" if existing else "rulesets"
-            actions.append((endpoint(repo, suffix), "PUT" if existing else "POST", desired))
+        desired = required_checks(details, evaluate=evaluate)
+        existing = named_ruleset(api, repo, listed, desired["name"])
+        if existing and same_ruleset(existing, desired):
+            print(f"{repo['full_name']}: {desired['name']} already matches")
+            continue
+        print(f"{repo['full_name']}: {'would ' if not api.apply else 'will '}{'update' if existing else 'create'} "
+              f"{desired['name']} ({desired['enforcement']})")
+        if not api.apply:
+            print(f"  {json.dumps(desired, ensure_ascii=False)}")
+        suffix = f"rulesets/{existing['id']}" if existing else "rulesets"
+        actions.append((endpoint(repo, suffix), "PUT" if existing else "POST", desired))
     if problems:
         print("Ruleset preflight is not satisfied:")
         for problem in problems:
@@ -408,30 +444,65 @@ def rulesets(api, repositories, template, evaluate):
             print(f"Applied {desired['name']} to {path}")
 
 
+def remove_merge_restriction(api, repositories):
+    removals, problems = [], []
+    for repo in repositories:
+        details = require_admin(api, repo)
+        listed = ruleset_list(api, repo, parents=False)
+        restriction = named_ruleset(api, repo, listed, OLD_RULESET)
+        if restriction is None:
+            print(f"{repo['full_name']}: no {OLD_RULESET} ruleset")
+            continue
+        if restriction["target"] != "branch" or restriction["rules"] != [{"type": "update"}]:
+            problems.append(f"{repo['full_name']}: {OLD_RULESET} has rules this rollout did not create")
+        desired = required_checks(details)
+        current = named_ruleset(api, repo, listed, desired["name"])
+        if current is None or not same_ruleset(current, desired):
+            problems.append(f"{repo['full_name']}: active {desired['name']} with {OWNER_CHECK} is not in place")
+        print(f"{repo['full_name']}: {'would' if not api.apply else 'will'} delete {OLD_RULESET} ({restriction['id']})")
+        removals.append(endpoint(repo, f"rulesets/{restriction['id']}"))
+    if problems:
+        print("Removal preflight is not satisfied:")
+        for problem in problems:
+            print(f"  {problem}")
+        if api.apply:
+            raise RolloutError("Removal preflight failed; no rulesets were deleted.")
+    if api.apply:
+        for path in removals:
+            api.request(path, method="DELETE")
+            print(f"Deleted {path}")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Plan the UltiKits PR spec rollout (dry run by default).")
+    parser = argparse.ArgumentParser(description="Plan the UltiKits pull request check rollout (dry run by default).")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Print the plan without writing anything (default)")
     mode.add_argument("--apply", action="store_true", help="Carry out the selected command")
+    parser.add_argument("--repo", action="append", metavar="NAME",
+                        help="Limit the command to this repository (repeatable; default: the whole inventory)")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("callers", help="Open caller PRs without merging them")
     backup_parser = commands.add_parser("backup", help="Export existing repository rules and classic protection")
     backup_parser.add_argument("directory", type=Path)
-    rules_parser = commands.add_parser("rulesets", help="Create or update both named rulesets on public repositories")
+    rules_parser = commands.add_parser("rulesets", help="Create or update the required checks on public repositories")
     rules_parser.add_argument("--evaluate", action="store_true", help="Use evaluate mode; fail if unsupported")
+    commands.add_parser("remove-merge-restriction",
+                        help=f"Delete the old {OLD_RULESET} ruleset where {OWNER_CHECK} is already required")
     args = parser.parse_args()
     api = GitHub(args.apply)
     print("Apply mode" if api.apply else "Dry run (read-only)", flush=True)
     try:
         repositories = inventory(api)
         public = [repo for repo in repositories if repo["visibility"] == "public"]
-        template = (ROOT / "callers/pr-spec.yml").read_bytes()
+        templates = caller_templates()
         if args.command == "callers":
-            callers(api, repositories, template)
+            callers(api, select(repositories, args.repo), templates)
         elif args.command == "backup":
-            backup(api, public, args.directory)
+            backup(api, select(public, args.repo), args.directory)
+        elif args.command == "rulesets":
+            rulesets(api, select(public, args.repo), templates, args.evaluate)
         else:
-            rulesets(api, public, template, args.evaluate)
+            remove_merge_restriction(api, select(public, args.repo))
     except (OSError, ValueError, RolloutError) as error:
         print(f"Rollout stopped: {error}", file=sys.stderr)
         return 1

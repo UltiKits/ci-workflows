@@ -1,6 +1,6 @@
 {
   "ci-workflows": {
-    "caller_exclusion": "hosts the reusable workflow at the caller path"
+    "caller_exclusion": "hosts the reusable workflows and keeps its own callers"
   },
   "UltiTools-Reborn": {
     "checks": ["🧪 Test & Coverage", "Release tooling regression suites"]

@@ -1,4 +1,5 @@
 import copy
+import re
 import subprocess
 import unittest
 from contextlib import redirect_stdout
@@ -23,6 +24,16 @@ def repository(name, **overrides):
         "allow_rebase_merge": False,
         **overrides,
     }
+
+
+PR_SPEC = ".github/workflows/pr-spec.yml"
+GATE = ".github/workflows/owner-approval.yml"
+SIGNAL = ".github/workflows/owner-approval-signal.yml"
+TEMPLATES = {PR_SPEC: b"spec", GATE: b"gate", SIGNAL: b"signal"}
+
+
+def merged_contents(api, repo, branch, path=PR_SPEC):
+    return (TEMPLATES[path], "sha") if path in TEMPLATES else (None, None)
 
 
 class RolloutTest(unittest.TestCase):
@@ -69,22 +80,13 @@ class RolloutTest(unittest.TestCase):
         self.assertEqual("issues disabled", excluded["UltiKits/UltiCore"])
         self.assertEqual("no default-branch commit", excluded["UltiKits/Empty"])
 
-    def test_merge_restriction_has_only_the_named_user(self):
-        restriction, checks = rollout.ruleset_payloads(repository("Active"), 123)
-        self.assertEqual([{"actor_id": 123, "actor_type": "User", "bypass_mode": "pull_request"}],
-                         restriction["bypass_actors"])
-        self.assertEqual([{"type": "update"}], restriction["rules"])
-        self.assertEqual([], checks["bypass_actors"])
-        self.assertEqual(["~DEFAULT_BRANCH"], restriction["conditions"]["ref_name"]["include"])
-        self.assertEqual("active", restriction["enforcement"])
-
     def test_required_checks_and_merge_methods_are_configured(self):
         repo = repository("UltiTools-Dev-Doc", default_branch="master")
-        restriction, checks = rollout.ruleset_payloads(repo, 123, evaluate=True)
+        checks = rollout.required_checks(repo, evaluate=True)
         self.assertEqual("evaluate", checks["enforcement"])
         self.assertEqual(["~DEFAULT_BRANCH", "refs/heads/alpha"],
                          checks["conditions"]["ref_name"]["include"])
-        self.assertEqual(restriction["conditions"], checks["conditions"])
+        self.assertEqual([], checks["bypass_actors"])
         rules = {rule["type"]: rule.get("parameters") for rule in checks["rules"]}
         self.assertEqual({"deletion", "non_fast_forward", "pull_request", "required_status_checks"},
                          set(rules))
@@ -92,11 +94,12 @@ class RolloutTest(unittest.TestCase):
         self.assertEqual(["merge", "squash"], rules["pull_request"]["allowed_merge_methods"])
         contexts = rules["required_status_checks"]["required_status_checks"]
         self.assertIn({"context": "PR spec / Validate", "integration_id": 15368}, contexts)
+        self.assertIn({"context": "Owner approval", "integration_id": 15368}, contexts)
         self.assertIn({"context": "Site builds with dead-link checking", "integration_id": 15368}, contexts)
         self.assertTrue(all(context["integration_id"] == 15368 for context in contexts))
 
     def test_ruleset_comparison_ignores_server_metadata_and_order_but_not_policy(self):
-        _, desired = rollout.ruleset_payloads(repository("UltiTools-Reborn"), 123)
+        desired = rollout.required_checks(repository("UltiTools-Reborn"))
         existing = copy.deepcopy(desired)
         existing.update(id=123, source="UltiKits/UltiTools-Reborn", created_at="2026-12-09")
         existing["rules"].reverse()
@@ -105,14 +108,14 @@ class RolloutTest(unittest.TestCase):
         existing["rules"][0]["parameters"]["required_status_checks"][0]["integration_id"] = 99
         self.assertFalse(rollout.same_ruleset(existing, desired))
 
-    def test_workflow_host_keeps_merge_restriction_without_required_status_checks(self):
-        restriction, checks = rollout.ruleset_payloads(repository("ci-workflows"), 123)
-        self.assertEqual("Merge restriction", restriction["name"])
-        self.assertEqual([{"type": "update"}], restriction["rules"])
-        self.assertEqual([{"actor_id": 123, "actor_type": "User", "bypass_mode": "pull_request"}],
-                         restriction["bypass_actors"])
-        self.assertEqual({"deletion", "non_fast_forward", "pull_request"},
-                         {rule["type"] for rule in checks["rules"]})
+    def test_workflow_host_requires_owner_approval_but_not_the_pr_spec(self):
+        checks = rollout.required_checks(repository("ci-workflows"))
+        [status_checks] = [rule for rule in checks["rules"] if rule["type"] == "required_status_checks"]
+        self.assertEqual([{"context": "Owner approval", "integration_id": 15368}],
+                         status_checks["parameters"]["required_status_checks"])
+
+    def test_templates_cover_every_caller(self):
+        self.assertEqual({PR_SPEC, GATE, SIGNAL}, set(rollout.caller_templates()))
 
     def test_callers_skip_the_workflow_host_even_without_its_config(self):
         host = repository("ci-workflows")
@@ -122,33 +125,36 @@ class RolloutTest(unittest.TestCase):
             with self.subTest(configured=bool(config)), patch.object(rollout, "CONFIG", config), \
                     patch.object(rollout, "contents", return_value=(None, None)) as contents, \
                     patch.object(rollout, "apply_caller") as apply_caller, redirect_stdout(StringIO()) as output:
-                rollout.callers(api, [host, other], b"caller")
+                rollout.callers(api, [host, other], TEMPLATES)
                 self.assertIn("UltiKits/ci-workflows: skip caller", output.getvalue())
                 self.assertTrue(all(call.args[1] == other for call in contents.call_args_list))
-                apply_caller.assert_called_once_with(api, other, b"caller", "main", False)
+                apply_caller.assert_called_once_with(api, other, TEMPLATES, "main", False)
 
     def test_apply_caller_refuses_direct_calls_for_the_workflow_host(self):
         api = Mock(apply=True)
         api.request.side_effect = AssertionError("caller guard must run before any API request")
         with self.assertRaisesRegex(rollout.RolloutError, "hosts the reusable workflow"):
-            rollout.apply_caller(api, repository("ci-workflows"), b"caller", "main")
+            rollout.apply_caller(api, repository("ci-workflows"), TEMPLATES, "main")
         api.request.assert_not_called()
 
-    def test_rulesets_do_not_require_caller_evidence_for_the_workflow_host(self):
+    def test_workflow_host_needs_owner_approval_evidence_only(self):
         repo = repository("ci-workflows")
-        api = Mock(apply=True)
-        api.request.return_value = {"id": 42}
-        with patch.object(rollout, "require_admin", return_value=repo), \
-                patch.object(rollout, "contents", return_value=(b"reusable", "sha")) as contents, \
-                patch.object(rollout, "has_successful_check", return_value=False) as successful_check, \
-                patch.object(rollout, "ruleset_list", return_value=[]), redirect_stdout(StringIO()):
-            rollout.rulesets(api, [repo], b"caller", evaluate=False)
-        contents.assert_not_called()
-        successful_check.assert_not_called()
-        self.assertEqual(["Merge restriction", "Required checks"], [
-            call.kwargs["payload"]["name"] for call in api.request.call_args_list
-            if call.kwargs.get("method") == "POST"
-        ])
+        for proven in (True, False):
+            api = Mock(apply=True)
+            with self.subTest(proven=proven), patch.object(rollout, "require_admin", return_value=repo), \
+                    patch.object(rollout, "contents", side_effect=merged_contents) as contents, \
+                    patch.object(rollout, "has_successful_check") as successful_check, \
+                    patch.object(rollout, "has_owner_status", return_value=proven), \
+                    patch.object(rollout, "ruleset_list", return_value=[]), redirect_stdout(StringIO()):
+                if proven:
+                    rollout.rulesets(api, [repo], TEMPLATES, evaluate=False)
+                else:
+                    with self.assertRaisesRegex(rollout.RolloutError, "no rulesets were changed"):
+                        rollout.rulesets(api, [repo], TEMPLATES, evaluate=False)
+                successful_check.assert_not_called()
+                self.assertEqual({GATE, SIGNAL}, {call.args[3] for call in contents.call_args_list})
+            self.assertEqual(["Required checks"] if proven else [],
+                             [call.kwargs["payload"]["name"] for call in api.request.call_args_list])
 
     def test_rollout_pr_body_passes_checker(self):
         result = check(rollout.caller_pr_body(42), "maintainer", lambda number: {"state": "open"})
@@ -159,42 +165,161 @@ class RolloutTest(unittest.TestCase):
                  repository("UltiTools-Dev-Doc", default_branch="master")]
         api = Mock(apply=False)
         output = StringIO()
-        with patch.object(rollout, "contents", return_value=(b"caller", "sha")), redirect_stdout(output):
-            rollout.callers(api, repos, b"caller")
+        with patch.object(rollout, "contents", side_effect=lambda *args: (
+                TEMPLATES.get(args[3], b"old"), "sha")), redirect_stdout(output):
+            rollout.callers(api, repos, TEMPLATES)
         plan = output.getvalue()
         self.assertIn("UltiKits/UltiChat:main: would", plan)
         self.assertIn("delete .github/pull_request_template.md", plan)
-        self.assertIn("UltiKits/UltiTools-Reborn:main: caller already matches", plan)
-        self.assertIn("UltiKits/UltiTools-Dev-Doc:master: caller already matches", plan)
-        self.assertIn("UltiKits/UltiTools-Dev-Doc:alpha: caller already matches", plan)
+        self.assertIn("UltiKits/UltiTools-Reborn:main: callers already match", plan)
+        self.assertIn("UltiKits/UltiTools-Dev-Doc:master: callers already match", plan)
+        self.assertIn("UltiKits/UltiTools-Dev-Doc:alpha: callers already match", plan)
         api.request.assert_not_called()
 
     def test_callers_plan_uses_distinct_head_branches_for_dev_doc(self):
         output = StringIO()
         with patch.object(rollout, "contents", return_value=(None, None)), redirect_stdout(output):
             rollout.callers(Mock(apply=False), [repository("UltiTools-Dev-Doc", default_branch="master")],
-                            b"caller")
+                            TEMPLATES)
         plan = output.getvalue()
-        self.assertIn("on chore/pr-spec-check, and open a PR to master", plan)
-        self.assertIn("on chore/pr-spec-check-alpha, and open a PR to alpha", plan)
+        self.assertIn("on chore/shared-pr-checks, and open a PR to master", plan)
+        self.assertIn("on chore/shared-pr-checks-alpha, and open a PR to alpha", plan)
 
-    def test_caller_apply_deletes_template_and_resumes_a_partial_branch(self):
-        repo = repository("UltiChat")
+    def test_callers_plan_lists_only_the_missing_files(self):
+        output = StringIO()
+        with patch.object(rollout, "contents", side_effect=lambda *args: (
+                (b"spec", "sha") if args[3] == PR_SPEC else (None, None))), redirect_stdout(output):
+            rollout.callers(Mock(apply=False), [repository("UltiTools-Reborn")], TEMPLATES)
+        self.assertIn(GATE, output.getvalue())
+        self.assertIn(SIGNAL, output.getvalue())
+        self.assertNotIn(PR_SPEC, output.getvalue())
+
+    def apply_to_branch(self, branch, comparison, remove_template=False):
+        """Run apply_caller on an existing branch whose files are given by path."""
         api = Mock(apply=True)
-        api.request.side_effect = [[], {"ahead_by": 1, "files": [
-            {"filename": ".github/workflows/pr-spec.yml", "status": "added"},
-        ]}, None, {"html_url": "https://example.org/pr"}]
+
+        def request(path, method="GET", **kwargs):
+            if "/compare/" in path:
+                return {"ahead_by": len(comparison), "files": [
+                    {"filename": name, "status": status} for name, status in comparison.items()]}
+            return [] if "/pulls?" in path else {"html_url": "https://example.org/pr"}
+
+        api.request.side_effect = request
         with patch.object(rollout, "branch_ref", side_effect=[{"object": {"sha": "base"}},
                                                                {"object": {"sha": "head"}}]), \
-                patch.object(rollout, "contents", side_effect=[(b"caller", "caller-blob"),
-                                                               (b"old", "template-blob")]), \
+                patch.object(rollout, "contents", side_effect=lambda *args: (
+                    (branch[args[3]], f"{args[3]}-blob") if args[3] in branch else (None, None))), \
                 patch.object(rollout, "open_issue", return_value=42), redirect_stdout(StringIO()):
-            rollout.apply_caller(api, repo, b"caller", "main", remove_template=True)
-        deletion, pull = api.request.call_args_list[-2:]
-        self.assertEqual(("repos/UltiKits/UltiChat/contents/.github/pull_request_template.md",), deletion.args)
-        self.assertEqual("DELETE", deletion.kwargs["method"])
-        self.assertEqual("template-blob", deletion.kwargs["payload"]["sha"])
-        self.assertEqual("main", pull.kwargs["payload"]["base"])
+            rollout.apply_caller(api, repository("UltiChat"), TEMPLATES, "main", remove_template)
+        return [(call.kwargs["method"], call.args[0].removeprefix("repos/UltiKits/UltiChat/"), call.kwargs["payload"])
+                for call in api.request.call_args_list if call.kwargs.get("method", "GET") != "GET"]
+
+    def test_caller_apply_deletes_template_and_resumes_a_partial_branch(self):
+        template = ".github/pull_request_template.md"
+        writes = self.apply_to_branch({PR_SPEC: b"spec", GATE: b"gate", template: b"old"}, {GATE: "added"},
+                                      remove_template=True)
+        self.assertEqual([("PUT", f"contents/{SIGNAL}"), ("DELETE", f"contents/{template}"), ("POST", "pulls")],
+                         [write[:2] for write in writes])
+        self.assertEqual(f"{template}-blob", writes[1][2]["sha"])
+        self.assertEqual("main", writes[2][2]["base"])
+
+    def test_caller_apply_updates_an_outdated_caller(self):
+        writes = self.apply_to_branch({PR_SPEC: b"spec", GATE: b"older", SIGNAL: b"signal"}, {SIGNAL: "added"})
+        self.assertEqual([("PUT", f"contents/{GATE}"), ("POST", "pulls")], [write[:2] for write in writes])
+        self.assertEqual(f"{GATE}-blob", writes[0][2]["sha"])
+
+    def test_caller_apply_refuses_a_branch_with_other_changes(self):
+        merged = {PR_SPEC: b"spec", GATE: b"gate", SIGNAL: b"signal"}
+        for branch, comparison in ((merged, {GATE: "added", "README.md": "modified"}),
+                                   ({**merged, GATE: b"tampered"}, {GATE: "added"})):
+            with self.subTest(comparison=comparison), \
+                    self.assertRaisesRegex(rollout.RolloutError, "unrelated changes"):
+                self.apply_to_branch(branch, comparison)
+
+    def ruleset_api(self, restriction=None, checks=None, apply=True):
+        """Serve the live rulesets of one repository and record what is written."""
+        live = {}
+        if restriction is not None:
+            live[1] = {"id": 1, "name": "Merge restriction", "target": "branch", **restriction}
+        if checks is not None:
+            live[2] = {"id": 2, **checks}
+        api = Mock(apply=apply)
+
+        def request(path, method="GET", **kwargs):
+            if method == "DELETE":
+                del live[int(path.rsplit("/", 1)[1])]
+                return None
+            if "/rulesets?" in path:
+                return [{"id": key, "name": value["name"]} for key, value in live.items()]
+            return copy.deepcopy(live[int(re.search(r"rulesets/(\d+)", path)[1])])
+
+        api.request.side_effect = request
+        return api
+
+    def remove(self, api, repo):
+        output = StringIO()
+        with patch.object(rollout, "require_admin", return_value=repo), redirect_stdout(output):
+            rollout.remove_merge_restriction(api, [repo])
+        return output.getvalue()
+
+    def deleted(self, api):
+        return [call.args[0] for call in api.request.call_args_list if call.kwargs.get("method") == "DELETE"]
+
+    def test_merge_restriction_is_removed_once_owner_approval_is_enforced(self):
+        repo = repository("Active")
+        restriction = {"rules": [{"type": "update"}], "enforcement": "disabled"}
+        api = self.ruleset_api(restriction, rollout.required_checks(repo))
+        self.remove(api, repo)
+        self.assertEqual(["repos/UltiKits/Active/rulesets/1"], self.deleted(api))
+        self.assertIn("no Merge restriction", self.remove(api, repo))
+
+    def test_merge_restriction_dry_run_only_reads(self):
+        repo = repository("Active")
+        api = self.ruleset_api({"rules": [{"type": "update"}]}, rollout.required_checks(repo), apply=False)
+        self.assertIn("would delete Merge restriction (1)", self.remove(api, repo))
+        self.assertEqual([], self.deleted(api))
+
+    def test_merge_restriction_stays_while_owner_approval_is_not_enforced(self):
+        repo = repository("Active")
+        restriction = {"rules": [{"type": "update"}]}
+        without_owner = rollout.required_checks(repo)
+        without_owner["rules"][-1]["parameters"]["required_status_checks"].pop()
+        for checks in (None, rollout.required_checks(repo, evaluate=True), without_owner):
+            with self.subTest(checks=checks):
+                api = self.ruleset_api(restriction, checks)
+                with self.assertRaisesRegex(rollout.RolloutError, "no rulesets were deleted"):
+                    self.remove(api, repo)
+                self.assertEqual([], self.deleted(api))
+
+    def test_an_unrelated_ruleset_with_the_same_name_is_not_deleted(self):
+        repo = repository("Active")
+        api = self.ruleset_api({"rules": [{"type": "update"}, {"type": "creation"}]}, rollout.required_checks(repo))
+        with self.assertRaisesRegex(rollout.RolloutError, "no rulesets were deleted"):
+            self.remove(api, repo)
+        self.assertEqual([], self.deleted(api))
+
+    def test_owner_status_must_come_from_actions_on_a_default_branch_pull_request(self):
+        repo = repository("Active")
+        good = {"context": "Owner approval", "state": "pending", "creator": {"id": 41898282}}
+        for status, expected in ((good, True), ({**good, "state": "success"}, True),
+                                 ({**good, "state": "error"}, False),
+                                 ({**good, "context": "Other"}, False),
+                                 ({**good, "creator": {"id": 7}}, False),
+                                 ({**good, "creator": None}, False)):
+            with self.subTest(status=status):
+                api = Mock(apply=False)
+                api.request.side_effect = [[{"head": {"sha": "abc"}}], [status]]
+                self.assertEqual(expected, rollout.has_owner_status(api, repo))
+                pulls, statuses = api.request.call_args_list
+                self.assertIn("pulls?state=all&base=main&", pulls.args[0])
+                self.assertIn("commits/abc/statuses", statuses.args[0])
+
+    def test_repository_selection(self):
+        repos = [repository("Active"), repository("Other")]
+        self.assertEqual(repos, rollout.select(repos, None))
+        self.assertEqual([repos[1]], rollout.select(repos, ["other"]))
+        with self.assertRaisesRegex(rollout.RolloutError, "Missing"):
+            rollout.select(repos, ["Active", "Missing"])
 
     def test_rulesets_refuse_issues_disabled_before_writing(self):
         repo = repository("Active")
@@ -203,23 +328,31 @@ class RolloutTest(unittest.TestCase):
         api.request.return_value = {"id": 42}
         with patch.object(rollout, "require_admin", return_value=details), redirect_stdout(StringIO()):
             with self.assertRaisesRegex(rollout.RolloutError, "issues disabled"):
-                rollout.rulesets(api, [repo], b"caller", evaluate=False)
+                rollout.rulesets(api, [repo], TEMPLATES, evaluate=False)
         self.assertTrue(all(call.kwargs.get("method", "GET") == "GET" for call in api.request.call_args_list))
 
-    def test_rulesets_require_all_target_callers_and_a_successful_run_before_any_write(self):
+    def test_rulesets_require_all_callers_and_evidence_before_any_write(self):
         repo = repository("UltiTools-Dev-Doc", default_branch="master")
-        for evaluate, alpha, success in ((False, b"caller", False), (True, None, True)):
-            with self.subTest(evaluate=evaluate), redirect_stdout(StringIO()):
-                api = Mock(apply=True)
-                api.request.return_value = {"id": 42}
+        for missing, check_ran, status_seen, problem in (
+            (None, False, True, "master: no verified successful PR spec / Validate run"),
+            (None, True, False, "master: no verified Owner approval status"),
+            (("alpha", PR_SPEC), True, True, f"alpha: {PR_SPEC} not merged"),
+            (("alpha", SIGNAL), True, True, f"alpha: {SIGNAL} not merged"),
+            (("master", GATE), True, True, f"master: {GATE} not merged"),
+        ):
+            with self.subTest(problem=problem):
+                api, output = Mock(apply=True), StringIO()
                 with patch.object(rollout, "require_admin", return_value=repo), \
-                        patch.object(rollout, "contents", side_effect=[(b"caller", "sha"), (alpha, None)]), \
-                        patch.object(rollout, "has_successful_check", return_value=success, create=True), \
+                        patch.object(rollout, "contents", side_effect=lambda _api, _repo, branch, path: (
+                            (None, None) if (branch, path) == missing else (TEMPLATES[path], "sha"))), \
+                        patch.object(rollout, "has_successful_check", return_value=check_ran), \
+                        patch.object(rollout, "has_owner_status", return_value=status_seen), \
                         patch.object(rollout, "ruleset_list", return_value=[]), \
-                        patch.object(rollout, "protection", return_value=None):
+                        patch.object(rollout, "protection", return_value=None), redirect_stdout(output):
                     with self.assertRaisesRegex(rollout.RolloutError, "no rulesets were changed"):
-                        rollout.rulesets(api, [repo], b"caller", evaluate=evaluate)
-                self.assertTrue(all(call.kwargs.get("method", "GET") == "GET" for call in api.request.call_args_list))
+                        rollout.rulesets(api, [repo], TEMPLATES, evaluate=False)
+                self.assertIn(problem, output.getvalue())
+                api.request.assert_not_called()
 
     def test_successful_check_requires_the_exact_job_and_a_pr_into_the_default_branch(self):
         repo = repository("UltiTools-Dev-Doc", default_branch="master")
