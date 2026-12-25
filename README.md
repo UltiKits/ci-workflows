@@ -115,6 +115,9 @@ Docs: none
   variant would require `pull-requests: write` and still could not write on
   ordinary fork PRs; no such variant is included. Fork runs remain subject to
   repository Actions policies, including any required maintainer approval.
+- A linked issue that was transferred to another repository still passes, and
+  closing a linked issue after the check passed does not change the result;
+  editing the PR body reruns it. `Closes #N` on a heading line does not count.
 
 ### Known limitation
 
@@ -229,7 +232,8 @@ python3 scripts/rollout/rollout.py remove-merge-restriction
    PR targeting the default branch, and an `Owner approval` status written by
    GitHub Actions on such a PR. Merging the caller PR itself produces that
    status. If any selected repository fails the preflight, nothing changes.
-   `ci-workflows` does not require `PR spec / Validate`.
+   A successful run on a PR from a fork counts too, if it targets the default
+   branch. `ci-workflows` does not require `PR spec / Validate`.
    `rulesets --evaluate` requests evaluation instead of enforcement and stops
    if GitHub rejects it; it does not fall back to a different mode.
 4. Apply `remove-merge-restriction` to delete the `Merge restriction` ruleset
@@ -242,7 +246,13 @@ python3 scripts/rollout/rollout.py remove-merge-restriction
 Only public repositories receive rulesets. The required-checks ruleset has no
 bypass actors. Extra contexts are listed in
 [`scripts/rollout/config.json`](scripts/rollout/config.json). Other rulesets
-and classic branch protection are not removed. Runs with matching rulesets or
+and classic branch protection are not removed.
+
+A repository that maintains its own callers is registered there with
+`caller_exclusion` (the reason) and `"own_callers": true`: `callers` skips it,
+and the `rulesets` preflight only requires the caller files to exist, with the
+same check and status evidence. `callers` also refuses to overwrite a file that
+declares `workflow_call`. Runs with matching rulesets or
 caller PRs do not recreate them; if an apply is interrupted, inspect the
 reported operations before rerunning.
 

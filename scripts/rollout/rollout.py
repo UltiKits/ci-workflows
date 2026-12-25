@@ -9,7 +9,6 @@ from urllib.parse import quote, urlencode
 
 
 ORGANIZATION = "UltiKits"
-WORKFLOW_HOST = f"{ORGANIZATION}/ci-workflows"
 EXCLUDED = {"ultitools-kotlin": "excluded by rollout scope", "UltiCore": "issues disabled"}
 EXPECTED = (38, 29)
 CHECK = "PR spec / Validate"
@@ -59,8 +58,24 @@ def endpoint(repo, suffix):
     return f"repos/{repo['full_name']}/{suffix}"
 
 
+def workflow_host():
+    """The repository that the PR spec caller uses, so renaming it there is enough."""
+    text = (ROOT / "callers" / Path(CALLER).name).read_text(encoding="utf-8")
+    match = re.search(rf"^\s*uses:\s*([\w.-]+/[\w.-]+)/{re.escape(CALLER)}@", text, re.MULTILINE)
+    if not match:
+        raise RolloutError(f"callers/{Path(CALLER).name}: cannot read the workflow repository from `uses:`")
+    return match[1]
+
+
 def is_workflow_host(repo):
-    return repo["full_name"].casefold() == WORKFLOW_HOST.casefold()
+    return repo["full_name"].casefold() == workflow_host().casefold()
+
+
+def refuse_reusable(repo, branch, files):
+    """A caller never declares workflow_call: such a file is a shared workflow that must not be overwritten."""
+    for path, content in files.items():
+        if content and re.search(rb"^[^#\n]*\bworkflow_call\b", content, re.MULTILINE):
+            raise RolloutError(f"{repo['full_name']}:{branch}: {path} is a reusable workflow; refusing to overwrite it")
 
 
 def caller_templates():
@@ -200,6 +215,7 @@ def apply_caller(api, repo, templates, target, remove_template=False):
     pulls = api.request(endpoint(repo, f"pulls?{query}"), pages=True)
     ref = existing["object"]["sha"] if existing else base_sha
     current = {path: contents(api, repo, ref, path) for path in templates}
+    refuse_reusable(repo, branch if existing else target, {path: entry[0] for path, entry in current.items()})
     outdated = [path for path, template in templates.items() if current[path][0] != template]
     template_sha = contents(api, repo, ref, LOCAL_TEMPLATE)[1] if remove_template else None
     if existing and ref != base_sha:
@@ -253,9 +269,12 @@ def callers(api, repositories, templates):
     removals = 0
     for repo in targets:
         wanted = {path: templates[path] for path in caller_paths(repo)}
-        for target in target_branches(repo):
-            outdated = [path for path, template in wanted.items()
-                        if contents(api, repo, target, path)[0] != template]
+        current = {target: {path: contents(api, repo, target, path)[0] for path in wanted}
+                   for target in target_branches(repo)}
+        for target, files in current.items():
+            refuse_reusable(repo, target, files)
+        for target, files in current.items():
+            outdated = [path for path, template in wanted.items() if files[path] != template]
             remove_template = (repo["name"] not in KEEP_TEMPLATE
                                and contents(api, repo, target, LOCAL_TEMPLATE)[1] is not None)
             removals += remove_template
@@ -418,9 +437,12 @@ def rulesets(api, repositories, templates, evaluate):
         branches = target_branches(details)
         host = is_workflow_host(details)
         paths = caller_paths(details)
+        own = CONFIG.get(repo["name"], {}).get("own_callers")
         for branch in branches:
-            problems.extend(f"{repo['full_name']}:{branch}: {path} not merged" for path in paths
-                            if contents(api, details, branch, path)[0] != templates[path])
+            for path in paths:
+                content = contents(api, details, branch, path)[0]
+                if content is None if own else content != templates[path]:
+                    problems.append(f"{repo['full_name']}:{branch}: {path} not merged")
         default = f"{repo['full_name']}:{details['default_branch']}"
         if not host and not has_successful_check(api, details):
             problems.append(f"{default}: no verified successful {CHECK} run")
