@@ -3,6 +3,8 @@
     "caller_exclusion": "hosts the reusable workflows and keeps its own callers"
   },
   "UltiTools-Reborn": {
+    "caller_exclusion": "keeps its own callers for its merge queue",
+    "own_callers": true,
     "checks": ["🧪 Test & Coverage", "Release tooling regression suites"]
   },
   "ultitools-maven-plugin": {

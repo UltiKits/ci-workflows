@@ -1,9 +1,11 @@
 import copy
 import re
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts.pr_spec import check
@@ -161,6 +163,101 @@ class RolloutTest(unittest.TestCase):
             self.assertEqual([], result.errors)
             self.assertEqual(GATE in paths, "Owner approval" in body)
 
+    def template_root(self, directory, text):
+        (Path(directory) / "callers").mkdir()
+        (Path(directory) / "callers" / "pr-spec.yml").write_text(text, encoding="utf-8")
+        return patch.object(rollout, "ROOT", Path(directory))
+
+    def test_the_workflow_host_is_read_from_the_pr_spec_caller(self):
+        text = "jobs:\n  pr-spec:\n    uses: UltiKits/shared/.github/workflows/pr-spec.yml@main\n"
+        with tempfile.TemporaryDirectory() as directory, self.template_root(directory, text):
+            self.assertEqual([GATE, SIGNAL], rollout.caller_paths(repository("shared")))
+            self.assertIn(PR_SPEC, rollout.caller_paths(repository("ci-workflows")))
+            api = Mock(apply=True)
+            with self.assertRaisesRegex(rollout.RolloutError, "hosts the reusable workflow"):
+                rollout.apply_caller(api, repository("shared"), TEMPLATES, "main")
+            api.request.assert_not_called()
+
+    def test_an_unreadable_workflow_host_stops_the_rollout(self):
+        with tempfile.TemporaryDirectory() as directory, self.template_root(directory, "jobs: {}\n"):
+            with self.assertRaisesRegex(rollout.RolloutError, "cannot read the workflow repository"):
+                rollout.is_workflow_host(repository("Active"))
+
+    def test_callers_refuse_to_overwrite_a_reusable_workflow(self):
+        reusable = (b"on:\n  workflow_call:\n", b"on: [push, workflow_call]\n",
+                    b"on: {push: {branches: ['a#b']}, workflow_call: {}}\n")
+        for apply in (True, False):
+            for body in reusable:
+                # The second protected branch holds it: the first one must not be written either.
+                repo = repository("UltiTools-Dev-Doc", default_branch="master")
+                api = Mock(apply=apply)
+                with self.subTest(apply=apply, body=body), \
+                        patch.object(rollout, "contents", side_effect=lambda _api, _repo, branch, path: (
+                            (body, "sha") if (branch, path) == ("alpha", GATE) else (None, None))), \
+                        patch.object(rollout, "apply_caller") as apply_caller, redirect_stdout(StringIO()):
+                    with self.assertRaisesRegex(rollout.RolloutError, f"alpha: {GATE} is a reusable workflow"):
+                        rollout.callers(api, [repo], TEMPLATES)
+                    apply_caller.assert_not_called()
+                    api.request.assert_not_called()
+
+    def test_apply_caller_writes_nothing_over_a_reusable_workflow(self):
+        api = Mock(apply=True)
+        api.request.side_effect = lambda path, **kwargs: [] if "/pulls?" in path else {"html_url": "pr"}
+        with patch.object(rollout, "branch_ref", side_effect=[{"object": {"sha": "base"}}, None]), \
+                patch.object(rollout, "contents", return_value=(b"on:\n  workflow_call:\n", "sha")), \
+                patch.object(rollout, "open_issue", return_value=42) as open_issue, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(rollout.RolloutError, "is a reusable workflow"):
+                rollout.apply_caller(api, repository("UltiChat"), TEMPLATES, "main")
+        open_issue.assert_not_called()
+        self.assertTrue(all(call.kwargs.get("method", "GET") == "GET" for call in api.request.call_args_list))
+
+    def test_a_comment_about_workflow_call_is_not_a_trigger(self):
+        with patch.object(rollout, "contents", return_value=(b"# not workflow_call\non: push\n", "sha")), \
+                patch.object(rollout, "apply_caller") as apply_caller, redirect_stdout(StringIO()):
+            rollout.callers(Mock(apply=True), [repository("Private", visibility="private")], TEMPLATES)
+        apply_caller.assert_called_once()
+
+    def test_callers_skip_a_repository_that_keeps_its_own_callers(self):
+        api = Mock(apply=True)
+        with patch.object(rollout, "contents") as contents, \
+                patch.object(rollout, "apply_caller") as apply_caller, redirect_stdout(StringIO()) as output:
+            rollout.callers(api, [repository("UltiTools-Reborn")], TEMPLATES)
+        self.assertIn("UltiKits/UltiTools-Reborn: skip caller (keeps its own callers", output.getvalue())
+        contents.assert_not_called()
+        apply_caller.assert_not_called()
+
+    def preflight(self, name, files, check_ran=True, status_seen=True):
+        repo, api, output = repository(name), Mock(apply=True), StringIO()
+        with patch.object(rollout, "require_admin", return_value=repo), \
+                patch.object(rollout, "contents", side_effect=lambda *args: (
+                    (files[args[3]], "sha") if args[3] in files else (None, None))), \
+                patch.object(rollout, "has_successful_check", return_value=check_ran), \
+                patch.object(rollout, "has_owner_status", return_value=status_seen), \
+                patch.object(rollout, "ruleset_list", return_value=[]), redirect_stdout(output):
+            try:
+                rollout.rulesets(api, [repo], TEMPLATES, evaluate=False)
+            except rollout.RolloutError:
+                api.request.assert_not_called()
+                return output.getvalue()
+        api.request.assert_called_once()
+        return None
+
+    def test_rulesets_only_require_own_callers_to_exist_and_still_require_evidence(self):
+        own = {path: b"own" for path in TEMPLATES}
+        self.assertIsNone(self.preflight("UltiTools-Reborn", own))
+        for path in TEMPLATES:
+            with self.subTest(missing=path):
+                files = {key: value for key, value in own.items() if key != path}
+                self.assertIn(f"{path} not merged", self.preflight("UltiTools-Reborn", files))
+        self.assertIn("no verified successful", self.preflight("UltiTools-Reborn", own, check_ran=False))
+        self.assertIn("no verified Owner approval status",
+                      self.preflight("UltiTools-Reborn", own, status_seen=False))
+
+    def test_rulesets_still_compare_callers_elsewhere(self):
+        for name, path in (("Active", PR_SPEC), ("ci-workflows", GATE)):
+            with self.subTest(name=name):
+                self.assertIn(f"{path} not merged", self.preflight(name, {**TEMPLATES, path: b"own"}))
+
     def test_private_repositories_only_get_the_pr_spec_caller(self):
         private, api = repository("Private", visibility="private"), Mock(apply=True)
         with patch.object(rollout, "contents", return_value=(None, None)), \
@@ -183,7 +280,7 @@ class RolloutTest(unittest.TestCase):
         plan = output.getvalue()
         self.assertIn("UltiKits/UltiChat:main: would", plan)
         self.assertIn("delete .github/pull_request_template.md", plan)
-        self.assertIn("UltiKits/UltiTools-Reborn:main: callers already match", plan)
+        self.assertIn("UltiKits/UltiTools-Reborn: skip caller", plan)
         self.assertIn("UltiKits/UltiTools-Dev-Doc:master: callers already match", plan)
         self.assertIn("UltiKits/UltiTools-Dev-Doc:alpha: callers already match", plan)
         api.request.assert_not_called()
@@ -209,7 +306,7 @@ class RolloutTest(unittest.TestCase):
         output = StringIO()
         with patch.object(rollout, "contents", side_effect=lambda *args: (
                 (b"spec", "sha") if args[3] == PR_SPEC else (None, None))), redirect_stdout(output):
-            rollout.callers(Mock(apply=False), [repository("UltiTools-Reborn")], TEMPLATES)
+            rollout.callers(Mock(apply=False), [repository("UltiMenu")], TEMPLATES)
         self.assertIn(GATE, output.getvalue())
         self.assertIn(SIGNAL, output.getvalue())
         self.assertNotIn(PR_SPEC, output.getvalue())
