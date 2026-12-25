@@ -184,7 +184,8 @@ class RolloutTest(unittest.TestCase):
                 rollout.is_workflow_host(repository("Active"))
 
     def test_callers_refuse_to_overwrite_a_reusable_workflow(self):
-        reusable = (b"on:\n  workflow_call:\n", b"on: [push, workflow_call]\n")
+        reusable = (b"on:\n  workflow_call:\n", b"on: [push, workflow_call]\n",
+                    b"on: {push: {branches: ['a#b']}, workflow_call: {}}\n")
         for apply in (True, False):
             for body in reusable:
                 # The second protected branch holds it: the first one must not be written either.

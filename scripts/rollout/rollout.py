@@ -74,7 +74,7 @@ def is_workflow_host(repo):
 def refuse_reusable(repo, branch, files):
     """A caller never declares workflow_call: such a file is a shared workflow that must not be overwritten."""
     for path, content in files.items():
-        if content and re.search(rb"^[^#\n]*\bworkflow_call\b", content, re.MULTILINE):
+        if content and re.search(rb"^(?![ \t]*#).*\bworkflow_call\b", content, re.MULTILINE):
             raise RolloutError(f"{repo['full_name']}:{branch}: {path} is a reusable workflow; refusing to overwrite it")
 
 

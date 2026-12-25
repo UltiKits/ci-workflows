@@ -220,7 +220,8 @@ python3 scripts/rollout/rollout.py remove-merge-restriction
    template and the aligned Reborn and Dev-Doc templates are preserved.
    The token must be able to write workflow files, issues, and PRs. `UltiCore`
    is excluded because issues are disabled; the expected inventory is 38
-   repositories, 29 of them public. `callers` skips `ci-workflows`, which keeps
+   repositories, 29 of them public. `callers` skips repositories with their own
+   callers (see `own_callers` below) and `ci-workflows`, which keeps
    its own copies of the owner approval callers: its reusable PR spec workflow
    occupies that caller's path.
 2. With repository admin access, apply `backup` to export existing rulesets
@@ -228,7 +229,7 @@ python3 scripts/rollout/rollout.py remove-merge-restriction
    before applying any rulesets. `--apply backup` writes only local JSON.
 3. Merge the callers onto every protected branch **before** applying
    `rulesets`. The preflight requires issues to be enabled, all callers to
-   match on every protected branch, a successful `PR spec / Validate` job on a
+   match on every protected branch (with `own_callers`, only to exist), a successful `PR spec / Validate` job on a
    PR targeting the default branch, and an `Owner approval` status written by
    GitHub Actions on such a PR. Merging the caller PR itself produces that
    status. If any selected repository fails the preflight, nothing changes.
@@ -252,7 +253,9 @@ A repository that maintains its own callers is registered there with
 `caller_exclusion` (the reason) and `"own_callers": true`: `callers` skips it,
 and the `rulesets` preflight only requires the caller files to exist, with the
 same check and status evidence. `callers` also refuses to overwrite a file that
-declares `workflow_call`. Runs with matching rulesets or
+declares `workflow_call`.
+
+Runs with matching rulesets or
 caller PRs do not recreate them; if an apply is interrupted, inspect the
 reported operations before rerunning.
 
