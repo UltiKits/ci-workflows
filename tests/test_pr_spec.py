@@ -74,13 +74,27 @@ class PrSpecTest(unittest.TestCase):
         for field, invalid in (
             ("UAT", "UAT: required — <reason>"),
             ("Breaking", "Breaking:   "),
-            ("Docs", "Docs: not a link"),
+            ("Docs", "Docs:   "),
         ):
             for replacement in ("", invalid):
                 with self.subTest(field=field, replacement=replacement):
                     lines = [replacement if line.startswith(field + ":") else line
                              for line in BODY.splitlines()]
                     self.assertEqual([field], self.validate("\n".join(lines)).errors)
+
+    def test_docs_accepts_none_links_and_explanations(self):
+        for value in ("README, CHANGELOG", "none.", "none", "None", "https://example.org/guide",
+                      "<https://example.org/guide>", "[guide](https://example.org/guide)", "owner/repo#42"):
+            with self.subTest(value=value):
+                body = BODY.replace("Docs: https://example.org/guide", f"Docs: {value}")
+                self.assertEqual([], self.validate(body).errors)
+
+    def test_docs_rejects_empty_placeholder_missing_and_duplicate_lines(self):
+        for line in ("Docs:", "Docs: <!-- README -->", "Docs: TODO", "Docs: <link>", "Docs: ...",
+                     "", "Docs: none\nDocs: README"):
+            with self.subTest(line=line):
+                body = BODY.replace("Docs: https://example.org/guide", line)
+                self.assertEqual(["Docs"], self.validate(body).errors)
 
     def test_comments_and_placeholders_do_not_count(self):
         examples = """<!--

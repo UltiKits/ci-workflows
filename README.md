@@ -102,8 +102,8 @@ Docs: none
   merge still follows GitHub's default-branch behavior.
 - `UAT` must say `required` or `not required` (case-insensitive), followed by
   `—`, `–`, or `-` and a reason.
-- `Breaking` takes `none` or an explanation. `Docs` takes `none`
-  (case-insensitive), an HTTP(S) link, or `owner/repo#123`. HTML comments,
+- `Breaking` and `Docs` each take `none` or an explanation; for `Docs` that
+  includes a link or a note such as `README, CHANGELOG`. HTML comments,
   template placeholders, and declarations in code examples do not satisfy
   the fields. An unclosed `<!--` is stripped only to the end of its line.
   The check verifies presence, not the quality of explanations or whether a

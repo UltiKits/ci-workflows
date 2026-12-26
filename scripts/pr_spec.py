@@ -14,7 +14,7 @@ EXAMPLES = {
     "Tests": "`## Tests` followed by commands and actual results.",
     "UAT": "`UAT: not required — CI metadata only` (or `UAT: required — changes player login`).",
     "Breaking": "`Breaking: none` (or `Breaking: removes the legacy configuration key`).",
-    "Docs": "`Docs: none`, `Docs: https://example.org/guide`, or `Docs: owner/repo#123`.",
+    "Docs": "`Docs: none` (or `Docs: README, CHANGELOG`, or a documentation link).",
 }
 SECTIONS = ("What and why", "Threat model", "Tests")
 BOTS = {"dependabot[bot]", "renovate[bot]"}
@@ -23,8 +23,6 @@ FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
 METADATA = re.compile(r"^ {0,3}((?i:UAT)|Breaking|Docs):[ \t]*(.*)$")
 UAT = re.compile(r"(?:required|not required)[ \t]+[—–-][ \t]+(.+)", re.IGNORECASE)
-URL = r"https?://[^\s/<>()]+[^\s<>()]*"
-DOCS = re.compile(rf"(?:(?i:none)|{URL}|<{URL}>|\[[^\]\n]+\]\({URL}\)|[\w-]+/[\w.-]+#[1-9][0-9]*)")
 PLACEHOLDER = re.compile(r"(?:todo|tbd|<[^<>:/]+>|\.{3}|…)", re.IGNORECASE)
 
 
@@ -106,7 +104,7 @@ def check(body, author, issue_lookup):
         errors.append("UAT")
     if len(metadata["Breaking"]) != 1 or not meaningful(metadata["Breaking"][0]):
         errors.append("Breaking")
-    if len(metadata["Docs"]) != 1 or not DOCS.fullmatch(metadata["Docs"][0]):
+    if len(metadata["Docs"]) != 1 or not meaningful(metadata["Docs"][0]):
         errors.append("Docs")
     return Result(errors)
 
